@@ -1,6 +1,19 @@
 # -*- coding: utf-8 -*-
 """bp_patch.py — Beatport-обогащение для auto_tagger.
 
+v8.11: правки №19.2/№19.4/№19.5. (1) №19.5 — проверка времени: тегер передаёт
+file_dur в bp_enrich_release; _entry_from сверяет длительность совпавшего по
+имени трека с файлом (±3 с) — фантомный «History» 2016 с треком другой длины
+больше не проходит в пару дат. (2) №19.2 — кандидат раннего релиза в паре дат
+обязан нести ВСЕХ артистов файла (_artist_matches_all): чужой одноимённый
+сингл отсекается до треклиста. (3) №19.4 — диагностика: в строке «добрал»
+видны имя/id/дата релиза-источника, при паре дат — имя и артисты раннего
+релиза, отклонённые по артистам кандидаты печатаются в лог.
+
+v8.10: правка №19 — счётчик запросов Beatport (_BP_REQ): каждый вызов _http
+инкрементирует счётчик, автотегер читает его для пофайловой статистики
+«сеть: N запр. / пауза M с» и итоговой строки «Сеть: X запр.» в итоге прогона.
+
 v8.8: правка №17.2 и №18.2. (1) Полный треклист релиза со всеми страницами
 API (_bp_tracklist): старый одиночный запрос api/v4/catalog/tracks/?release_id=
 отдаёт первую пачку (10 треков), и треки дальше терялись — на альбоме Sprouted
@@ -115,8 +128,12 @@ try:
 except Exception:
     _SESS = None   # curl_cffi ne ustanovlen - rabotaem po-staromu cherez urllib
 
+# --- v8.10: счётчик запросов для статистики автотегера (правка №19) ---------
+_BP_REQ = {"n": 0}
+
 
 def _http(url, method="GET", data=None, headers=None, timeout=15):
+    _BP_REQ["n"] += 1  # v8.10: каждый сетевой вызов — в счётчик статистики №19
     """GET/POST \u0441 TLS-\u043e\u0442\u043f\u0435\u0447\u0430\u0442\u043a\u043e\u043c \u0431\u0440\u0430\u0443\u0437\u0435\u0440\u0430, \u0435\u0441\u043b\u0438 \u0435\u0441\u0442\u044c curl_cffi, \u0438\u043d\u0430\u0447\u0435 urllib.
 
     \u0412\u043e\u0437\u0432\u0440\u0430\u0449\u0430\u0435\u0442 (\u043a\u043e\u0434_\u043e\u0442\u0432\u0435\u0442\u0430_\u0438\u043b\u0438_None, \u0442\u0435\u043a\u0441\u0442_\u043e\u0442\u0432\u0435\u0442\u0430)."""
@@ -414,6 +431,48 @@ def _artist_matches(rel_artists, artist):
     return False
 
 
+def _artist_matches_all(rel_artists, artist):
+    """№19.2: ВСЕ части имени файла (разрез коллаба + фиты) должны найтись
+    среди артистов релиза. _artist_matches требует лишь одного совпадения —
+    для кандидата пары дат этого мало: чужой одноимённый релиз другого
+    артиста проходил (кейс History — фантомный сингл 2016 съедал дату и
+    каталожник)."""
+    parts = _artist_parts(artist)
+    if not parts:
+        return True
+    names = []
+    for a in rel_artists or []:
+        n = (a.get("name") or "").strip() if isinstance(a, dict) else (str(a) if a else "")
+        if n:
+            names.append(n)
+    for part in parts:
+        if not any(_same_artist(n, part) for n in names):
+            return False
+    return True
+
+
+def _dur_seconds(v):
+    """№19.5: длительность трека Beatport в секундах (None, если не распознана)."""
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v) if 0 < v < 10800 else None
+    s = str(v).strip()
+    if not s:
+        return None
+    m = re.fullmatch(r"(\d+):(\d{1,2})(?::(\d{1,2}))?", s)
+    if m:
+        if m.group(3) is not None:
+            return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+        return int(m.group(1)) * 60 + int(m.group(2))
+    if re.fullmatch(r"\d+", s):
+        return float(s)
+    return None
+
+
+BP_DUR_TOL = 3  # №19.5: допуск сверки длительности, с (как у тегера)
+
+
 def _fmt_date(iso):
     m = re.match(r"(\d{4})-(\d{2})-(\d{2})", str(iso or ""))
     if not m:
@@ -634,7 +693,7 @@ def _bp_tracklist(rid):
     return out
 
 
-def _entry_from(rel, data, title, strict, require_track=False, strict_name="\u0441\u0431\u043e\u0440\u043d\u0438\u043a", title_alt=""):
+def _entry_from(rel, data, title, strict, require_track=False, strict_name="\u0441\u0431\u043e\u0440\u043d\u0438\u043a", title_alt="", file_dur=None):
     """\u0421\u043e\u0431\u0438\u0440\u0430\u0435\u0442 \u043a\u0430\u0440\u0442\u043e\u0447\u043a\u0443 \u0440\u0435\u043b\u0438\u0437\u0430 \u0432 \u043a\u0435\u0448-\u0437\u0430\u043f\u0438\u0441\u044c. strict=True \u2014 \u0436\u0430\u043d\u0440 \u0442\u043e\u043b\u044c\u043a\u043e \u043f\u043e
     \u0442\u0440\u0435\u043a\u0443 \u0438\u0437 \u0442\u0440\u0435\u043a\u043b\u0438\u0441\u0442\u0430, \u043b\u0438\u0431\u043e \u043f\u043e \u0435\u0434\u0438\u043d\u043e\u043c\u0443 \u0436\u0430\u043d\u0440\u0443 \u0432\u0441\u0435\u0445 \u0442\u0440\u0435\u043a\u043e\u0432. require_track=True \u2014
     \u0442\u0440\u0435\u043a \u043e\u0431\u044f\u0437\u0430\u043d \u043d\u0430\u0439\u0442\u0438\u0441\u044c \u0432 \u0442\u0440\u0435\u043a\u043b\u0438\u0441\u0442\u0435, \u0438\u043d\u0430\u0447\u0435 \u043a\u0430\u0440\u0442\u043e\u0447\u043a\u0430 \u043d\u0435 \u043e\u0442\u0434\u0430\u0451\u0442\u0441\u044f \u0432\u043e\u0432\u0441\u0435
@@ -674,11 +733,18 @@ def _entry_from(rel, data, title, strict, require_track=False, strict_name="\u04
     def _pick(tracks):
         picked = None
         near_name, near_r = "", 0.0
+        dur_rej = []   # №19.5: совпадения по имени, отброшенные сверкой времени
         for t in tracks:
             if not isinstance(t, dict):
                 continue
             for _tt in titles:
                 if _track_name_match(_track_full_parts(t), _tt) is not None:
+                    # №19.5: трек обязан совпасть и по длительности (±3 с)
+                    if file_dur:
+                        tl = _dur_seconds(t.get("length"))
+                        if tl and abs(tl - float(file_dur)) > BP_DUR_TOL:
+                            dur_rej.append((_track_full_parts(t), tl))
+                            continue
                     picked = t
                     break
             if picked is not None:
@@ -688,9 +754,9 @@ def _entry_from(rel, data, title, strict, require_track=False, strict_name="\u04
                 ratio = SequenceMatcher(None, _norm(_fp), _tgt_norm).ratio()
                 if ratio > near_r:
                     near_r, near_name = ratio, _fp
-        return picked, near_name, near_r
+        return picked, near_name, near_r, dur_rej
 
-    picked, near_name, near_r = _pick(tracks)
+    picked, near_name, near_r, dur_rej = _pick(tracks)
     # v8.8: трек может жить за первой страницей треклиста (API отдаёт по 10).
     # Если трек обязателен, а в первой пачке его нет — добираем полный список
     # и матчим заново, прежде чем отклонять релиз.
@@ -699,7 +765,7 @@ def _entry_from(rel, data, title, strict, require_track=False, strict_name="\u04
         if isinstance(full, list) and len(full) > len(tracks):
             print(f"  Beatport: {strict_name}: трека в первой пачке ({len(tracks)} тр.) нет — добираю полный треклист ({len(full)} тр.)")
             tracks = full
-            picked, near_name, near_r = _pick(tracks)
+            picked, near_name, near_r, dur_rej = _pick(tracks)
 
     matched_name = ""
     genre = ""
@@ -712,6 +778,11 @@ def _entry_from(rel, data, title, strict, require_track=False, strict_name="\u04
         # relizu ne pishem, chtoby ne pripisat fayl k chuzhomu relizu.
         # Isklyuchenie: treklist ne poluchen (kartochka est, trekov net) -
         # set morgnula, prinimaem reliz s preduprezhdeniem.
+        # №19.5: если совпадения по имени были отброшены сверкой времени —
+        # это видно в логе (фантом другого трека не пройдёт молча).
+        if dur_rej:
+            _dr = "; ".join(f"«{n}» ({tl:.0f} с)" for n, tl in dur_rej[:3])
+            print(f"  Beatport: {strict_name}: совпадения по имени отброшены сверкой времени (файл {float(file_dur):.0f} с): {_dr} — каталожник не пишу")
         if tracks:
             near = f" (\u0431\u043b\u0438\u0436\u0430\u0439\u0448\u0435\u0435: \u00ab{near_name}\u00bb)" if near_name else ""
             print(f"  Beatport: {strict_name}: \u0442\u0440\u0435\u043a \u00ab{tgt}\u00bb \u0432 \u0442\u0440\u0435\u043a\u043b\u0438\u0441\u0442\u0435 ({len(tracks)} \u0442\u0440.) \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d{near} \u2014 \u043a\u0430\u0442\u0430\u043b\u043e\u0436\u043d\u0438\u043a \u043d\u0435 \u043f\u0438\u0448\u0443")
@@ -1049,11 +1120,13 @@ def _apply(data, ent, need, from_cache=False):
             data["single_confirmed"] = 1
         got.append(f"\u043f\u0430\u0440\u0430 \u0434\u0430\u0442 \u2014 {ent.get('first_type') or 'Single'} {ff or '?'} \u0432\u044b\u0448\u0435\u043b \u0440\u0430\u043d\u044c\u0448\u0435, {sr} \u2014 \u0432\u0442\u043e\u0440\u044b\u043c")
     if got:
-        src = "Beatport (\u0438\u0437 \u043a\u0435\u0448\u0430)" if from_cache else "Beatport"
-        print(f"  {src}: \u0434\u043e\u0431\u0440\u0430\u043b: {', '.join(got)}")
+        src = "Beatport (из кеша)" if from_cache else "Beatport"
+        # №19.4: источник решения — имя, id и дата релиза
+        _si = f" — источник: «{ent.get('name')}» (id {ent.get('rid')}, {ent.get('date') or 'дата ?'})" if ent.get("name") else ""
+        print(f"  {src}: добрал: {', '.join(got)}{_si}")
 
 
-def bp_enrich_release(data, artist, album, title="", title_alt="", hint_album=""):
+def bp_enrich_release(data, artist, album, title="", title_alt="", hint_album="", file_dur=None):
     """\u0414\u043e\u0431\u0438\u0440\u0430\u0435\u0442 \u043f\u043e\u043b\u044f \u0432 data \u0438\u0437 Beatport. \u0416\u0430\u043d\u0440 \u043f\u0435\u0440\u0435\u0431\u0438\u0432\u0430\u0435\u0442 \u0432\u0441\u0435\u0433\u0434\u0430 (\u0435\u0441\u043b\u0438 \u0440\u0435\u043b\u0438\u0437
     \u043d\u0430\u0439\u0434\u0435\u043d \u0438 \u0436\u0430\u043d\u0440 \u0432 Beatport \u0437\u0430\u043f\u043e\u043b\u043d\u0435\u043d), \u043e\u0441\u0442\u0430\u043b\u044c\u043d\u043e\u0435 \u2014 \u0442\u043e\u043b\u044c\u043a\u043e \u043f\u0443\u0441\u0442\u044b\u0435 \u043f\u043e\u043b\u044f.
     \u0415\u0441\u043b\u0438 \u0430\u043b\u044c\u0431\u043e\u043c \u043f\u0443\u0441\u0442, \u0441\u043d\u0430\u0447\u0430\u043b\u0430 \u043f\u0440\u043e\u0432\u0435\u0440\u044f\u0435\u0442\u0441\u044f \u043f\u043e\u0434\u0441\u043a\u0430\u0437\u043a\u0430 \u0430\u043b\u044c\u0431\u043e\u043c\u0430 \u0442\u0435\u0433\u0435\u0440\u0430
@@ -1147,13 +1220,13 @@ def bp_enrich_release(data, artist, album, title="", title_alt="", hint_album=""
                 if isinstance(rel, dict) and rel.get("id"):
                     ent = _entry_from(rel, data, title, True,
                                       require_track=True, strict_name="\u043f\u043e\u0434\u0441\u043a\u0430\u0437\u043a\u0430 \u0430\u043b\u044c\u0431\u043e\u043c\u0430",
-                                      title_alt=title_alt)
+                                      title_alt=title_alt, file_dur=file_dur)
             if not ent:
                 cands = _search_by_track(artist, title) or []
                 for rel in cands:
                     ent = _entry_from(rel, data, title, True,
                                       require_track=True, strict_name="\u043f\u043e\u0438\u0441\u043a \u043f\u043e \u0442\u0440\u0435\u043a\u0443",
-                                      title_alt=title_alt)
+                                      title_alt=title_alt, file_dur=file_dur)
                     if ent:
                         break      # pervyy kandidat, u kotorogo trek podtverdilsya treklistom
         if not ent:
@@ -1179,7 +1252,7 @@ def bp_enrich_release(data, artist, album, title="", title_alt="", hint_album=""
                     print("  Beatport: \u043f\u0440\u043e\u0432\u0435\u0440\u0435\u043d\u043e 3 \u043a\u0430\u043d\u0434\u0438\u0434\u0430\u0442\u0430 \u0431\u0435\u0437 \u043f\u043e\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043d\u0438\u044f \u0442\u0440\u0435\u043a\u0430 \u2014 \u0441\u0442\u043e\u043f")
                     break
                 e = _entry_from(rel, data, title, False, require_track=rq,
-                                strict_name="\u0430\u043b\u044c\u0431\u043e\u043c", title_alt=title_alt)
+                                strict_name="\u0430\u043b\u044c\u0431\u043e\u043c", title_alt=title_alt, file_dur=file_dur)
                 checked += 1
                 if e:
                     chosen_rel, ent = rel, e
@@ -1197,9 +1270,15 @@ def bp_enrich_release(data, artist, album, title="", title_alt="", hint_album=""
                         rd = (str(rel.get("publish_date") or "") or "")[:10]
                         if not rd or rd >= cd:
                             continue
+                        # №19.2: ранний релиз обязан нести всех артистов файла —
+                        # чужой одноимённый сингл пары дат не получает
+                        if not _artist_matches_all(rel.get("artists") or [], artist):
+                            _pa = ", ".join((a.get("name") or "") if isinstance(a, dict) else str(a) for a in (rel.get("artists") or [])) or "?"
+                            print(f"  Beatport: пара дат: кандидат «{rel.get('name')}» ({rd}, {_pa}) отклонён — артисты не совпали с файлом")
+                            continue
                         pchecked += 1
                         e2 = _entry_from(rel, data, title, False, require_track=True,
-                                         strict_name="\u0440\u0430\u043d\u043d\u0438\u0439 \u0440\u0435\u043b\u0438\u0437 (\u043f\u0430\u0440\u0430)", title_alt=title_alt)
+                                         strict_name="\u0440\u0430\u043d\u043d\u0438\u0439 \u0440\u0435\u043b\u0438\u0437 (\u043f\u0430\u0440\u0430)", title_alt=title_alt, file_dur=file_dur)
                         if e2:
                             nm = _canon_rel_name_match(rel.get("name") or "", title or "") if title else None
                             ftype = "Single" if nm is not None else "EP"
@@ -1207,7 +1286,9 @@ def bp_enrich_release(data, artist, album, title="", title_alt="", hint_album=""
                             ent["second_released"] = _fmt_date(cd)
                             ent["first_type"] = ftype
                             ent["single_confirmed"] = 1
-                            print(f"  Beatport: \u043f\u0430\u0440\u0430 \u0434\u0430\u0442 \u2014 {ftype} {_fmt_date(rd)} \u0432\u044b\u0448\u0435\u043b \u0440\u0430\u043d\u044c\u0448\u0435, {_fmt_date(cd)} \u2014 \u0432\u0442\u043e\u0440\u044b\u043c")
+                            # №19.4: кто именно найден ранним релизом — имя и артисты
+                            _pa = ", ".join((a.get("name") or "") if isinstance(a, dict) else str(a) for a in (rel.get("artists") or [])) or "?"
+                            print(f"  Beatport: \u043f\u0430\u0440\u0430 \u0434\u0430\u0442 \u2014 {ftype} {_fmt_date(rd)} «{rel.get('name')}» ({_pa}) \u0432\u044b\u0448\u043b\u0430 \u0440\u0430\u043d\u044c\u0448\u0435, {_fmt_date(cd)} \u2014 \u0432\u0442\u043e\u0440\u044b\u043c")
                             break
             else:
                 cache[key] = {"ts": time.time(), "none": 1}
@@ -1224,7 +1305,7 @@ def bp_enrich_release(data, artist, album, title="", title_alt="", hint_album=""
                 return
             ent = _entry_from(rel, data, title, strict,
                               require_track=require_track, strict_name=strict_name,
-                              title_alt=title_alt)
+                              title_alt=title_alt, file_dur=file_dur)
     if not ent:
         if track_mode:
             # vse kandidaty otbrosheny proverkoy treklista - ne keshiruem "naydeno"

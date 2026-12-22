@@ -18,6 +18,15 @@ import time
 # --- учёт времени пауз (счётчик всех time.sleep) ---
 _PAUSE_TOTAL = {"sec": 0.0}
 _real_sleep = time.sleep
+
+# --- правка №19: счётчик сети и контрфактической экономии --------------------
+# Сколько HTTP-запросов сделал прогон (Beatport считает отдельно в bp_patch),
+# и сколько запросов мы НЕ сделали, потому что сработали алиасы по artistId
+# или офлайн-пропуски ленивых кандидатов (№18.4) — это ответ на вопрос
+# «а что было бы без artistId»: сравнение уходит в лог как оценка.
+_REQ_TOTAL = {"itunes": 0, "other": 0}
+_REQ_SAVED = {"req": 0, "alias": 0, "lazy": 0}
+_LAZY_SKIP_NORM = {}   # счётчик пропущенных ленивых кандидатов за прогон (в памяти)
 def _sanitize_catalog_dates(cat, save_path=None):
     """Фантом-фильтр: bare-дату каталога (без времени — от скрапера) сверяем
     с iTunes API, если тот же альбом встречается и с датой с временем.
@@ -149,11 +158,20 @@ def _pause_fmt(sec):
 
 import traceback
 try:
+    import bp_patch as _BP_MOD
     from bp_patch import bp_enrich_release
 except Exception as _bp_import_e:  # bp_patch.py не найден или бит — обогащение отключено
+    _BP_MOD = None
     def bp_enrich_release(*_a, **_k):
         raise RuntimeError(f"bp_patch не загружен ({_bp_import_e})")
     print(f"!!! bp_patch не загружен — Beatport-обогащение отключено: {_bp_import_e}")
+
+def _bp_req_n():
+    """№19: счётчик запросов Beatport из bp_patch (нет модуля/нет атрибута — 0)."""
+    try:
+        return int(getattr(_BP_MOD, "_BP_REQ", {"n": 0})["n"])
+    except Exception:
+        return 0
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -234,7 +252,7 @@ DAY_START = 3600         # первый релиз дня начинается �
 DAY_LEN = 24 * 3600      # длительность суток для распределения слотов, сек
 BLOCK_LEN = 6 * 3600     # длина блока старой схемы (только для чтения старых записей реестра)
 TYPE_BLOCK = {"Single": 0, "EP": 1, "Album": 2, "LP": 2, "Compilation": 3}  # легаси старой схемы
-SCRIPT_VERSION = "v6.6.10: правка №18.6 — маркер «первого релиза» (first_type) пишется только для релиза строго раньше источника тегов (<= → < во всех точках: скан по кешу, _later_rescan, автообновление каталога, finalize_release); гигиена: маркер без строго более раннего кандидата при релизе той же даты стирается — кейс Sprouted (first_type «Single» при тегах от LP той же даты) больше не воспроизводится; строка «первая дата — релиз» не врёт при равных датах; v6.6.9: правка №18.3–18.5 — ретрай none-кеша Beatport при пустом каталожнике; ленивый кандидат не строит каталог при подтверждённом офлайн-треке; тег artist/USLT/композитор от имени файла, а не от сплющенной кеш-записи; «(Single)» в USLT при EP/LP убран; v6.6.8: правка №17 — полный ключ артиста первым в скане: разрез «&» остаётся для ПОИСКА (коллаб может жить на сольном релизе участника), но сетевая сборка каталога идёт по полному имени, а разрезанные части стали ленивыми кандидатами как фиты (кеш + счётчик порога) — «Gabriel»-монстр на 100 запросов больше не собирается; точное совпадение имени артиста приоритетнее same_artist-подстроки при выборе из выдачи musicArtist; метка [EP]/[LP] в имени альбома главнее счётчика треков (Kinetic Cinema [EP] — EP, а не LP; исключение: [Single] при 3 треках — Apple-случай, исправляется в EP, как в v6.4; для VA-сборников метка не главнее is_compilation); v6.6.7: правка №16 — каталоги коллабораций алиасятся по artistId: свежий каталог с тем же штампом под другим ключом («GLXY & DRS», «GLXY & Degs», «GLXY & Halogenix» — один и тот же artistId GLXY) переиспользуется без сети и без паузы 10 с; сообщения о переезде тегов называют трек и отличают переезд от подтверждения на том же релизе; v6.6.5: правка №13 — сверка каталога по artistId работает и на кеш-попадании: artistId берётся lookup'ом по trackId (один запрос) и сохраняется в cache.json — следующие прогоны сверяются без запроса; v6.6.4: правка №12 — каталог артиста сверяется с artistId трека из резолва (жанр судьёй не служит: у iTunes жанры расставляет дистрибьютор, одноимённые артисты могут совпасть по жанру); чужой одноимённый каталог пересобирается по ID трека, каталог штампуется artist_id, записи релизов — aid; v6.6.3: правка №11 — фолбэк альбома для Beatport-патча больше не глотает NameError: album на момент вызова обогащения не определён, из-за чего каталожник брался от одноимённого сингла; правка №10 — продолжения-треки (Pt. II, Part 2) в скане каталога считаются другим треком, а не совпадением (пара дат «Don't Tell» больше не уезжает в 28 May 2021); v6.6.2: правка №7 — альбом из кеша передаётся Beatport-патчу как фолбэк, когда альбома в файле нет (каталожник больше не берётся от одноимённого сингла); правка №8 — убраны дубли строк лога «Обложка: из кэша» и «Тип релиза» (пометка «из кеша релиза» теперь в одной строке); правка №9 — сбой загрузки bp_patch печатается в шапке прогона, а не глотается молча; v6.6.1: правка №6.1 — ремикс-подсказка альбома не отбрасывается молча, а передается Beatport-патчу под проверкой треклиста; кандидат названия берется из тега файла; v6.6: правка №6 — зеркальный маркер (Single)/(EP) из файла сверяется с датой релиза (совпала — флаг не поднимается); бронь «1 слот вместо N» только при подтверждённой паре дат (second_released/first_type); v6.5: правка №5 — контракт «альбом в файле» сквозь finalize_release (misматч Single/EP -> один повторный заход в фолбэк альбома с отыгрышем compilation_single_override); v6.4: альбом-кеш (треклисты альбомов/сборников на диске, TTL 30 дней; офлайн-поиск трека в кеш-сборнике до сети; офлайн-lookup треклиста по collectionId); каталог-first (офлайн-скан до сети); полный скан релизов с треком; теги от первого альбома; лейбл через «/»; досмотр кэша later_checked; автообновление кэша из каталога; TTL 6 дней; допуск ±3 с; Apple «- Single» у 3-трековых EP исправляется в EP; типы релизов по числу треков; дедуп дублей каталогов; SSL-фолбэк обложек; повторы треклистов при сборке каталога — неполный каталог не кешируется; лимит каталога 200 релизов; маркер (Single)/(EP) в Released — только при отличии от типа релиза; автопауза 403 с бюджетом и отложкой файлов; гэп 3 с и окно 20 запросов к iTunes; пауза 20 с после сборки каталога; каталог, собранный в прогоне, не пересобирается; ленивые фиты — каталог из кеша, сборка на пороге повторов; автообновление кэша принимает более раннюю дату; ключи брони по collectionId с легаси-фолбэком по имени; кеш типа релиза по collectionId; нормализация жанра и альбомного артиста из RU-стора; честные сообщения обложек; файл без номера трека — в «Не найдено»"
+SCRIPT_VERSION = "v6.6.12: правка №19.1–19.5 — (№19.1) неудачная сборка каталога по имени запоминается за прогон и не повторяется (кейс «Genic & Gusto»: три попытки по имени перед artistId-сборкой), строка «сохранён» печатается и на artistId-маршруте; (№19.2) кандидат пары дат обязан нести всех артистов файла; (№19.3) приоритет кандидата с ожидаемой датой — подтверждён в сортировке _search_release_all (dr), без правок; (№19.4) диагностика: имя/id/дата релиза-источника в строке «добрал» Beatport, при паре дат — имя и артисты раннего релиза, отклонённые по артистам кандидаты видны в логе; (№19.5) file_dur уходит в bp_enrich_release, треки пары дат сверяются по времени ±3 с; v6.6.11: правка №19 — секундомер: счётчик HTTP-запросов (iTunes/Beatport/прочее) и паузы в итог прогона, пофайловая строка «сеть: N запр. / пауза M с» после каждого файла; контрфактическая экономия сети: алиас каталога по artistId печатает «сэкономлено ~N запр.» (мера — реальная стоимость сборки build_req, у старых записей оценка ~2 запр./релиз, минимум 20), офлайн-пропуски ленивых кандидатов (№18.4) считаются по порогу повторов в памяти прогона; итог: строка «Сеть: X запр. (...)» и «Сэкономлено сетью (оценка)»; v6.6.10: правка №18.6 — маркер «первого релиза» (first_type) пишется только для релиза строго раньше источника тегов (<= → < во всех точках: скан по кешу, _later_rescan, автообновление каталога, finalize_release); гигиена: маркер без строго более раннего кандидата при релизе той же даты стирается — кейс Sprouted (first_type «Single» при тегах от LP той же даты) больше не воспроизводится; строка «первая дата — релиз» не врёт при равных датах; v6.6.9: правка №18.3–18.5 — ретрай none-кеша Beatport при пустом каталожнике; ленивый кандидат не строит каталог при подтверждённом офлайн-треке; тег artist/USLT/композитор от имени файла, а не от сплющенной кеш-записи; «(Single)» в USLT при EP/LP убран; v6.6.8: правка №17 — полный ключ артиста первым в скане: разрез «&» остаётся для ПОИСКА (коллаб может жить на сольном релизе участника), но сетевая сборка каталога идёт по полному имени, а разрезанные части стали ленивыми кандидатами как фиты (кеш + счётчик порога) — «Gabriel»-монстр на 100 запросов больше не собирается; точное совпадение имени артиста приоритетнее same_artist-подстроки при выборе из выдачи musicArtist; метка [EP]/[LP] в имени альбома главнее счётчика треков (Kinetic Cinema [EP] — EP, а не LP; исключение: [Single] при 3 треках — Apple-случай, исправляется в EP, как в v6.4; для VA-сборников метка не главнее is_compilation); v6.6.7: правка №16 — каталоги коллабораций алиасятся по artistId: свежий каталог с тем же штампом под другим ключом («GLXY & DRS», «GLXY & Degs», «GLXY & Halogenix» — один и тот же artistId GLXY) переиспользуется без сети и без паузы 10 с; сообщения о переезде тегов называют трек и отличают переезд от подтверждения на том же релизе; v6.6.5: правка №13 — сверка каталога по artistId работает и на кеш-попадании: artistId берётся lookup'ом по trackId (один запрос) и сохраняется в cache.json — следующие прогоны сверяются без запроса; v6.6.4: правка №12 — каталог артиста сверяется с artistId трека из резолва (жанр судьёй не служит: у iTunes жанры расставляет дистрибьютор, одноимённые артисты могут совпасть по жанру); чужой одноимённый каталог пересобирается по ID трека, каталог штампуется artist_id, записи релизов — aid; v6.6.3: правка №11 — фолбэк альбома для Beatport-патча больше не глотает NameError: album на момент вызова обогащения не определён, из-за чего каталожник брался от одноимённого сингла; правка №10 — продолжения-треки (Pt. II, Part 2) в скане каталога считаются другим треком, а не совпадением (пара дат «Don't Tell» больше не уезжает в 28 May 2021); v6.6.2: правка №7 — альбом из кеша передаётся Beatport-патчу как фолбэк, когда альбома в файле нет (каталожник больше не берётся от одноимённого сингла); правка №8 — убраны дубли строк лога «Обложка: из кэша» и «Тип релиза» (пометка «из кеша релиза» теперь в одной строке); правка №9 — сбой загрузки bp_patch печатается в шапке прогона, а не глотается молча; v6.6.1: правка №6.1 — ремикс-подсказка альбома не отбрасывается молча, а передается Beatport-патчу под проверкой треклиста; кандидат названия берется из тега файла; v6.6: правка №6 — зеркальный маркер (Single)/(EP) из файла сверяется с датой релиза (совпала — флаг не поднимается); бронь «1 слот вместо N» только при подтверждённой паре дат (second_released/first_type); v6.5: правка №5 — контракт «альбом в файле» сквозь finalize_release (misматч Single/EP -> один повторный заход в фолбэк альбома с отыгрышем compilation_single_override); v6.4: альбом-кеш (треклисты альбомов/сборников на диске, TTL 30 дней; офлайн-поиск трека в кеш-сборнике до сети; офлайн-lookup треклиста по collectionId); каталог-first (офлайн-скан до сети); полный скан релизов с треком; теги от первого альбома; лейбл через «/»; досмотр кэша later_checked; автообновление кэша из каталога; TTL 6 дней; допуск ±3 с; Apple «- Single» у 3-трековых EP исправляется в EP; типы релизов по числу треков; дедуп дублей каталогов; SSL-фолбэк обложек; повторы треклистов при сборке каталога — неполный каталог не кешируется; лимит каталога 200 релизов; маркер (Single)/(EP) в Released — только при отличии от типа релиза; автопауза 403 с бюджетом и отложкой файлов; гэп 3 с и окно 20 запросов к iTunes; пауза 20 с после сборки каталога; каталог, собранный в прогоне, не пересобирается; ленивые фиты — каталог из кеша, сборка на пороге повторов; автообновление кэша принимает более раннюю дату; ключи брони по collectionId с легаси-фолбэком по имени; кеш типа релиза по collectionId; нормализация жанра и альбомного артиста из RU-стора; честные сообщения обложек; файл без номера трека — в «Не найдено»"
 print(f"=== Автотегирование — {SCRIPT_VERSION} ===")
 
 COVER_SIZE = 1200
@@ -298,6 +316,8 @@ _PROCESS_NOW = {"ok": False}  # флаг «провал из-за блокиро
 _ARTIST_JUST_BUILT = set()  # артисты, каталог которых собран из сети в этом прогоне
 _TRACK_ARTIST_ID = {}   # artistId треков по trackId за прогон (правка №12)
 _CAT_SYNC_LOCK = set()  # артисты, чей каталог уже пересобран по artistId в этом прогоне
+_CATALOG_BYNAME_FAILED = set()  # №19.1: артисты, чья сборка каталога по имени провалилась за прогон
+_CATALOG_BYNAME_SKIP_NOTE = set()  # №19.1: чтобы «пропускаю» печатался один раз на артиста
 
 def itunes_blocked():
     return time.time() < _ITUNES_BLOCK["until"]
@@ -343,6 +363,8 @@ def http_get(url, timeout=15, extra_headers=None, verify=True):
             print(f"  iTunes: {ITUNES_BURST_LIMIT} запросов — пауза {ITUNES_BURST_PAUSE} с")
             _tracked_sleep(ITUNES_BURST_PAUSE)
         _ITUNES_LAST_REQUEST["t"] = time.time()
+    # правка №19: счёт запроса — после предохранителя блокировки, заблокированные не считаются
+    _REQ_TOTAL["itunes" if is_itunes else "other"] += 1
     delays = [3, 8, 15]  # паузы при ответе 429 (Apple лимитирует частоту запросов)
     for attempt in range(len(delays) + 1):
         req = urllib.request.Request(url, headers=headers)
@@ -1887,6 +1909,7 @@ def compilation_single_override(res, artist, title, file_dur=None):
                         for cty in ("US", "GB"):
                             try:
                                 u = "https://itunes.apple.com/search?" + _up.urlencode({"term": term, "media": "music", "entity": "album", "limit": 25, "country": cty})
+                                _REQ_TOTAL["itunes"] += 1  # №19
                                 r_ = _ur.urlopen(_ur.Request(u, headers={"User-Agent": "Mozilla/5.0"}), timeout=15)
                                 got.extend(_j.loads(r_.read().decode("utf-8", "replace")).get("results") or [])
                             except Exception as e:
@@ -2228,7 +2251,17 @@ def _catalog_sync_artist(artist, res):
                     "releases": list(_alias.get("releases") or []),
                     "artist_id": str(aid)}
                 _save_artist_cache()
-                print(f"  Каталог «{artist}»: алиас по artistId {aid} — каталог уже собран под другим ключом, сеть не трогаю")
+                # №19: контрфактическая экономия — сколько стоила бы сборка этого
+                # каталога из сети. Если исходный каталог собирался в этом мире
+                # уже с патчем №19, у него записана реальная стоимость (build_req);
+                # старые записи оцениваем грубо: ~2 запр. на релиз, минимум 20.
+                try: _save_n = int(_alias.get("build_req") or 0)
+                except (TypeError, ValueError): _save_n = 0
+                if not _save_n:
+                    _save_n = max(20, 2 * len(_alias.get("releases") or []))
+                _REQ_SAVED["req"] += _save_n
+                _REQ_SAVED["alias"] += 1
+                print(f"  Каталог «{artist}»: алиас по artistId {aid} — каталог уже собран под другим ключом, сеть не трогаю (сэкономлено ~{_save_n} запр.)")
                 _ARTIST_JUST_BUILT.add(norm_rel(artist))
                 _cache_update_from_catalog(artist, _alias.get("releases") or [])
             else:
@@ -2397,6 +2430,15 @@ def _fetch_catalog_live(artist_name, artist_id=None):
     релизов пропущена из-за сети) в кеш не пишем: он живёт только в памяти
     прогона, а следующий запуск пересоберёт его целиком — дыра не проживёт
     весь TTL. Пустой результат тоже не кешируем (сеть не дала ничего)."""
+    # №19.1: сборка по имени, уже провалившаяся в этом прогоне, не повторяется —
+    # как в кейсе «Genic & Gusto»: две попытки по имени перед artistId-сборкой.
+    # artistId-маршрут (artist_id задан) не считается по-именным и не пропускается.
+    if artist_id is None and norm_rel(artist_name) in _CATALOG_BYNAME_FAILED:
+        if norm_rel(artist_name) not in _CATALOG_BYNAME_SKIP_NOTE:
+            _CATALOG_BYNAME_SKIP_NOTE.add(norm_rel(artist_name))
+            print(f"  Каталог «{artist_name}»: по имени не собирается в этом прогоне — пропускаю повторные попытки")
+        return [], True
+    _req0 = _REQ_TOTAL.get("itunes", 0) + _REQ_TOTAL.get("other", 0) + _bp_req_n()  # №19
     itunes, meta_i = _fetch_itunes_catalog(artist_name, artist_id)
     deezer, meta_d = _fetch_deezer_catalog(artist_name)
     rels = itunes + deezer
@@ -2411,12 +2453,18 @@ def _fetch_catalog_live(artist_name, artist_id=None):
         _load_artist_cache()[f"a:{norm_rel(artist_name)}"] = {
             "version": ARTIST_CACHE_VERSION,
             "fetched": datetime.date.today().isoformat(), "releases": rels,
-            "artist_id": str(meta_i.get("artist_id") or artist_id or "")}
+            "artist_id": str(meta_i.get("artist_id") or artist_id or ""),
+            "build_req": _REQ_TOTAL.get("itunes", 0) + _REQ_TOTAL.get("other", 0) + _bp_req_n() - _req0}  # №19: реальная стоимость сборки — алиас возьмёт её как меру экономии
         _save_artist_cache()
         _cache_update_from_catalog(artist_name, rels)
         _ARTIST_JUST_BUILT.add(norm_rel(artist_name))
+        # №19.1: строка «сохранён» печатается в самом месте сохранения —
+        # в том числе для artistId-маршрута, где раньше она терялась
+        print(f"  Каталог артиста '{artist_name}': {len(rels)} релизов — сохранён в {os.path.basename(ARTIST_CACHE_PATH)}")
         print(f"  Пауза {ITUNES_CATALOG_PAUSE} с после сборки каталога «{artist_name}»")
         _tracked_sleep(ITUNES_CATALOG_PAUSE)
+    if not rels and not incomplete and artist_id is None:
+        _CATALOG_BYNAME_FAILED.add(norm_rel(artist_name))  # №19.1
     return rels, incomplete
 
 def _artist_catalog_one(artist_name):
@@ -2432,9 +2480,7 @@ def _artist_catalog_one(artist_name):
     rels, incomplete = _fetch_catalog_live(artist_name)
     if incomplete:
         pass  # подробности уже напечатаны в _fetch_catalog_live
-    elif rels:
-        print(f"  Каталог артиста '{artist_name}': {len(rels)} релизов — сохранён в {os.path.basename(ARTIST_CACHE_PATH)}")
-    else:
+    elif not rels:
         print(f"  Каталог артиста '{artist_name}': не сохранён, повторю на следующем прогоне")
     return rels, True
 
@@ -2456,6 +2502,14 @@ def _artist_catalog_cached_only(artist_name, allow_network=True):
     if not allow_network:
         # ПРАВКА №18.4: трек уже подтверждён офлайн — ленивому кандидату
         # каталог только из дискового кеша: счётчик не двигаем, сеть не тратим
+        # №19: экономию считаем честно по порогу повторов — старый мир строил
+        # каталог на том же пороге, считаем один «виртуальный» пройденный порог
+        _ls = _LAZY_SKIP_NORM.get(norm_rel(artist_name), 0) + 1
+        _LAZY_SKIP_NORM[norm_rel(artist_name)] = _ls
+        if _ls >= FEAT_CATALOG_THRESHOLD:
+            _REQ_SAVED["req"] += 20
+            _REQ_SAVED["lazy"] += 1
+            _LAZY_SKIP_NORM[norm_rel(artist_name)] = 0
         return []
     # Свежего каталога нет: инкремент счётчика, на пороге — одна сборка из сети
     fkey = f"f:{norm_rel(artist_name)}"
@@ -4825,7 +4879,7 @@ def process_file(path):
             _bp_alt = read_title_tag(path)
         except Exception:
             pass
-        bp_enrich_release(data, artist, _bp_album, title, title_alt=_bp_alt, hint_album=_bp_hint)
+        bp_enrich_release(data, artist, _bp_album, title, title_alt=_bp_alt, hint_album=_bp_hint, file_dur=file_dur)
     except Exception as _bp_e:
         print(f"  Beatport: обогащение пропущено ({_bp_e})")
     has_data = any(data.get(f) for f in ("artist", "title", "date", "genre", "cover", "track"))
@@ -5215,12 +5269,19 @@ def run_once():
             except OSError: continue
             if size2 != size1: continue
             attempts[f] = attempts.get(f, 0) + 1
+            # №19: снапшот сети/пауз перед файлом — после обработки печатаем дельту
+            _req0 = _REQ_TOTAL.get("itunes", 0) + _REQ_TOTAL.get("other", 0) + _bp_req_n()
+            _p0 = _PAUSE_TOTAL["sec"]
             try:
                 if process_file(p) is True:  # файл отложен — попытку не списываем
                     attempts[f] = max(0, attempts.get(f, 0) - 1)
             except Exception:
                 print(f"Ошибка при обработке {f}:")
                 traceback.print_exc(file=sys.stdout)
+            _d_req = _REQ_TOTAL.get("itunes", 0) + _REQ_TOTAL.get("other", 0) + _bp_req_n() - _req0
+            _d_pause = _PAUSE_TOTAL["sec"] - _p0
+            if _d_req or _d_pause >= 1.0:
+                print(f"    сеть: {_d_req} запр. / пауза {_d_pause:.0f} с")
             try:
                 width = shutil.get_terminal_size().columns
             except Exception:
@@ -5250,6 +5311,11 @@ def run_once():
             print(f"  - {f} (отложок: {n}/{DEFER_MAX_ATTEMPTS})")
     print(f"Время работы: {elapsed // 60}:{elapsed % 60:02d}")
     print(f"    из них паузы: ~{_pause_fmt(_PAUSE_TOTAL['sec'])}")
+    # №19: сколько запросов ушло и сколько не ушло благодаря алиасам
+    _net_req = _REQ_TOTAL.get("itunes", 0) + _REQ_TOTAL.get("other", 0) + _bp_req_n()
+    print(f"Сеть: {_net_req} запр. (iTunes {_REQ_TOTAL.get('itunes', 0)}, Beatport {_bp_req_n()}, прочее {_REQ_TOTAL.get('other', 0)})")
+    if _REQ_SAVED["req"]:
+        print(f"    Сэкономлено сетью (оценка): ~{_REQ_SAVED['req']} запр. — алиасов {_REQ_SAVED['alias']}, офлайн-пропусков {_REQ_SAVED['lazy']}")
     print("Все треки в Inbox проверены — скрипт завершает работу.")
 
 if __name__ == "__main__":
