@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """bp_patch.py — Beatport-обогащение для auto_tagger.
+v8.15: правка №23 - дата добирается по id
+
 v8.14: правка №22.2 - pair-чек добирает кандитатов поиском по треку, если в
 альбомной выдаче нет более ранней даты
 
@@ -1292,7 +1294,16 @@ def bp_enrich_release(data, artist, album, title="", title_alt="", hint_album=""
                             break
                         if rel.get("id") == chosen_rel.get("id"):
                             continue
-                        rd = (str(rel.get("publish_date") or "") or "")[:10]
+                        rd = (str(rel.get("publish_date") or rel.get("release_date") or "") or "")[:10]
+                        # №23: у кандидата из поиска по треку даты в выдаче нет —
+                        # добираем карточку релиза по id (как в ветке каталожника, строка ~710)
+                        if not rd and rel.get("id"):
+                            _card = _call(f"https://api.beatport.com/v4/catalog/releases/{rel['id']}/")
+                            if isinstance(_card, dict):
+                                rd = (str(_card.get("publish_date") or _card.get("new_release_date") or "").strip())[:10]
+                                if rd:
+                                    rel["publish_date"] = rd
+                                    print(f"  Beatport: пара дат: «{rel.get('name')}» — дата добрана по id: {rd}")
                         if not rd or rd >= cd:
                             continue
                         # №19.2: ранний релиз обязан нести всех артистов файла —
