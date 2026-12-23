@@ -782,10 +782,10 @@ def _entry_from(rel, data, title, strict, require_track=False, strict_name="\u04
         # это видно в логе (фантом другого трека не пройдёт молча).
         if dur_rej:
             _dr = "; ".join(f"«{n}» ({tl:.0f} с)" for n, tl in dur_rej[:3])
-            print(f"  Beatport: {strict_name}: совпадения по имени отброшены сверкой времени (файл {float(file_dur):.0f} с): {_dr} — каталожник не пишу")
+            print(f"  Beatport: {strict_name}: «{rel.get('name')}» — совпадения по имени отброшены сверкой времени (файл {float(file_dur):.0f} с): {_dr} — каталожник не пишу")
         if tracks:
             near = f" (\u0431\u043b\u0438\u0436\u0430\u0439\u0448\u0435\u0435: \u00ab{near_name}\u00bb)" if near_name else ""
-            print(f"  Beatport: {strict_name}: \u0442\u0440\u0435\u043a \u00ab{tgt}\u00bb \u0432 \u0442\u0440\u0435\u043a\u043b\u0438\u0441\u0442\u0435 ({len(tracks)} \u0442\u0440.) \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d{near} \u2014 \u043a\u0430\u0442\u0430\u043b\u043e\u0436\u043d\u0438\u043a \u043d\u0435 \u043f\u0438\u0448\u0443")
+            print(f"  Beatport: {strict_name}: «{rel.get('name')}»: \u0442\u0440\u0435\u043a \u00ab{tgt}\u00bb \u0432 \u0442\u0440\u0435\u043a\u043b\u0438\u0441\u0442\u0435 ({len(tracks)} \u0442\u0440.) \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d{near} \u2014 \u043a\u0430\u0442\u0430\u043b\u043e\u0436\u043d\u0438\u043a \u043d\u0435 \u043f\u0438\u0448\u0443")
             return None
         if card:
             print(f"  Beatport: {strict_name}: \u0442\u0440\u0435\u043a\u043b\u0438\u0441\u0442 \u043d\u0435 \u043f\u043e\u043b\u0443\u0447\u0435\u043d \u2014 \u043f\u0440\u0438\u043d\u0438\u043c\u0430\u044e \u0440\u0435\u043b\u0438\u0437 \u00ab{rel.get('name')}\u00bb \u0431\u0435\u0437 \u043f\u0440\u043e\u0432\u0435\u0440\u043a\u0438 \u0442\u0440\u0435\u043a\u0430")
@@ -1191,6 +1191,10 @@ def bp_enrich_release(data, artist, album, title="", title_alt="", hint_album=""
                 pass
             else:
                 _apply(data, ent, need, from_cache=True)
+                # №20.1: если pair-чек уже выполнен и пары нет - скажем тегеру,
+                # что файловая "вторая дата" не переживает сетевую проверку
+                if ent.get("pair_done") and not ent.get("second_released"):
+                    data["pair_checked_no_early"] = 1
                 return
     if _load_state() is None:
         if not track_mode:
@@ -1290,6 +1294,9 @@ def bp_enrich_release(data, artist, album, title="", title_alt="", hint_album=""
                             _pa = ", ".join((a.get("name") or "") if isinstance(a, dict) else str(a) for a in (rel.get("artists") or [])) or "?"
                             print(f"  Beatport: \u043f\u0430\u0440\u0430 \u0434\u0430\u0442 \u2014 {ftype} {_fmt_date(rd)} «{rel.get('name')}» ({_pa}) \u0432\u044b\u0448\u043b\u0430 \u0440\u0430\u043d\u044c\u0448\u0435, {_fmt_date(cd)} \u2014 \u0432\u0442\u043e\u0440\u044b\u043c")
                             break
+                    # №20.1: pair-чек на этом релизе выполнен (нашла пара или нет) -
+                    # кеш-маршрут больше не будет пропускать проверку раннего релиза
+                    ent["pair_done"] = 1
             else:
                 cache[key] = {"ts": time.time(), "none": 1}
                 _save_cache(cache)

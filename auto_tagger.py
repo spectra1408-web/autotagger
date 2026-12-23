@@ -687,6 +687,13 @@ ARTIST_MAP = {
 def _norm_albumartist(s):
     return ARTIST_MAP.get(norm_rel(s), (s or "").strip())
 
+_SENTINELS = {"none", "null", "?", "-", "unknown"}
+def _clean_uslt(v):
+    # №20.3: литералы-заглушки ("none" и пр.), записанные старыми прогонами,
+    # не должны выживать в тегах и кеше - при чтении из файла глушим их
+    v = (v or "").strip()
+    return "" if v.lower() in _SENTINELS else v
+
 def normalize_genre(g):
     g = (g or "").strip()
     if not g:
@@ -696,7 +703,7 @@ def normalize_genre(g):
         return GENRE_MAP[low]
     if "drum" in low or "jungle" in low or "d&b" in low: return "Drum & Bass"
     if "dubstep" in low: return "Dubstep"
-    if "hip" in low or "rap" in low: return "Hip-Hop"
+    if re.search(r"\b(?:hip[-\s]?hop|rap)\b", low): return "Hip-Hop"
     if "house" in low: return "House"
     if "techno" in low: return "Techno"
     if re.search(r"\belectro\b", low): return "Electro"
@@ -5060,14 +5067,14 @@ def process_file(path):
         data["catalog"] = manual_catalog
     existing_catalog = ""
     if not data.get("catalog"):
-        existing_catalog = read_uslt_field(path, "Catalog")
+        existing_catalog = _clean_uslt(read_uslt_field(path, "Catalog"))
         if existing_catalog: print(f"  Каталожник: из файла — {existing_catalog}")
 
     existing_second = ""
     if not data.get("second_released"):
-        existing_second = read_uslt_field(path, "EP Released")
+        existing_second = _clean_uslt(read_uslt_field(path, "EP Released"))
         if not existing_second:
-            rel_line = read_uslt_field(path, "Released") or ""
+            rel_line = _clean_uslt(read_uslt_field(path, "Released") or "")
             m = re.match(r"^Released:\s*(.+?)\s*/\s*(.+?)\s*\((?:Single|EP)\)\s*$", rel_line)
             if m:
                 existing_second = m.group(1).strip()
@@ -5078,11 +5085,18 @@ def process_file(path):
                     m = re.search(r"/\s*(\d{1,2}\s+\w+\s+\d{4})\s*$", rel_line)
                 if m:
                     existing_second = m.group(1).strip()
-        if existing_second: print(f"  Вторая дата: из файла — {existing_second}")
+        if existing_second: print(f"  Вторая дата: из файла — {existing_second} (неподтверждено сетью)")
+
+    # №20.4: файловая дата - только гипотеза старого прогона. Если сеть уже
+    # подтвердила, что раннего релиза нет (pair_done без second_released в кеше) -
+    # файловый маркер игнорируем: iTunes-истина главнее файла
+    if existing_second and data.get("pair_checked_no_early"):
+        print(f"  Вторая дата: из файла {existing_second} — сеть подтвердила, что раннего релиза нет, не пишу")
+        existing_second = ""
 
     single_from_file = False
     if existing_second and not data.get("second_released"):
-        _rl = read_uslt_field(path, "Released") or ""
+        _rl = _clean_uslt(read_uslt_field(path, "Released") or "")
         if re.search(r"\((?:Single|EP)\)", _rl):
             # Правка №6: зеркальный маркер. Если ВСЕ даты в строке Released
             # совпадают с датой текущего релиза — маркер остался от старого
