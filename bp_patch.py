@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """bp_patch.py — Beatport-обогащение для auto_tagger.
+v8.14: правка №22.2 - pair-чек добирает кандитатов поиском по треку, если в
+альбомной выдаче нет более ранней даты
 
 v8.12: правка №22.1 — при промахе pair-чека в лог печатается перечень
 кандидатов выдачи с датами: молчаливого «раннего релиза нет» больше нет,
@@ -1269,6 +1271,21 @@ def bp_enrich_release(data, artist, album, title="", title_alt="", hint_album=""
                 # para dat: bolee ranniy reliz s tem zhe trekom
                 cd = (ent.get("date") or (str(chosen_rel.get("publish_date") or "")[:10]) or "")[:10]
                 if cd and rq and not (data.get("single_confirmed") and data.get("second_released")):
+                    # №22: альбомный запрос мог не достать ранний релиз (сэмплер) —
+                    # добираем кандидатов поиском по треку, их проверит тот же цикл
+                    _cand_early = any(
+                        r.get("id") != chosen_rel.get("id")
+                        and (str(r.get("publish_date") or "") or "")[:10]
+                        and (str(r.get("publish_date") or "") or "")[:10] < cd
+                        for r in cands)
+                    if not _cand_early:
+                        _tc = _search_by_track(artist, title) or []
+                        _seen = {r.get("id") for r in cands if isinstance(r, dict)}
+                        _tc = [r for r in _tc
+                               if isinstance(r, dict) and r.get("id") and r.get("id") not in _seen]
+                        if _tc:
+                            print(f"  Beatport: пара дат: в альбомной выдаче раннего нет — добираю {len(_tc)} канд. поиском по треку «{title}»")
+                            cands = cands + _tc
                     pchecked = 0
                     for rel in cands:
                         if pchecked >= 3:
