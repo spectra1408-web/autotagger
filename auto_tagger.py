@@ -3,7 +3,7 @@ _PHANTOM_MISS_LIMIT = 3  # промахов подряд до none
 _PHANTOM_MISS_TTL = 14*24*3600  # TTL счётчика промахов
 _PHANTOM_KEEP = set()  # fkey 'artist||album' — белый список
 # -*- coding: utf-8 -*-
-"""auto_tagger.py — автотегирование MP3 и FLAC (yutipy + прямой iTunes API + artist-hop + Deezer API + MusicBrainz) со сверкой длительности."""
+"""auto_tagger.py — автотегирование MP3 и FLAC (yutipy + прямой iTunes API + artist-hop + Beatport + Bandcamp) со сверкой длительности."""
 
 import datetime
 import hashlib
@@ -179,19 +179,12 @@ from difflib import SequenceMatcher
 
 try:
     from yutipy.itunes import Itunes
-    from yutipy.deezer import Deezer
     HAS_YUTIPY = True
 except Exception:
-    Itunes = Deezer = None
+    Itunes = None
     HAS_YUTIPY = False
 
-try:
-    import musicbrainzngs
-    musicbrainzngs.set_useragent("AutoTagger", "1.0", "spectra1408@gmail.com")
-    HAS_MB = True
-except Exception:
-    musicbrainzngs = None
-    HAS_MB = False
+
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -252,8 +245,141 @@ DAY_START = 3600         # первый релиз дня начинается �
 DAY_LEN = 24 * 3600      # длительность суток для распределения слотов, сек
 BLOCK_LEN = 6 * 3600     # длина блока старой схемы (только для чтения старых записей реестра)
 TYPE_BLOCK = {"Single": 0, "EP": 1, "Album": 2, "LP": 2, "Compilation": 3}  # легаси старой схемы
-SCRIPT_VERSION = "v6.6.14: №21.1 — вторая дата из файла/кеша ПОЗЖЕ первой при пустом single_confirmed сверяется офлайн со свежим каталогом артиста; релиза с этим треком и этой датой нет — дата не пишется и не хранится в кеше (кейс «Spend It All»: в теги попала дата промо-поста Dispatch вместо релиза); каталог недоступен — дата не трогается; compilation-файлы пропускаются, как в later_rescan;  правка №19.1–19.5 — (№19.1) неудачная сборка каталога по имени запоминается за прогон и не повторяется (кейс «Genic & Gusto»: три попытки по имени перед artistId-сборкой), строка «сохранён» печатается и на artistId-маршруте; (№19.2) кандидат пары дат обязан нести всех артистов файла; (№19.3) приоритет кандидата с ожидаемой датой — подтверждён в сортировке _search_release_all (dr), без правок; (№19.4) диагностика: имя/id/дата релиза-источника в строке «добрал» Beatport, при паре дат — имя и артисты раннего релиза, отклонённые по артистам кандидаты видны в логе; (№19.5) file_dur уходит в bp_enrich_release, треки пары дат сверяются по времени ±3 с; v6.6.11: правка №19 — секундомер: счётчик HTTP-запросов (iTunes/Beatport/прочее) и паузы в итог прогона, пофайловая строка «сеть: N запр. / пауза M с» после каждого файла; контрфактическая экономия сети: алиас каталога по artistId печатает «сэкономлено ~N запр.» (мера — реальная стоимость сборки build_req, у старых записей оценка ~2 запр./релиз, минимум 20), офлайн-пропуски ленивых кандидатов (№18.4) считаются по порогу повторов в памяти прогона; итог: строка «Сеть: X запр. (...)» и «Сэкономлено сетью (оценка)»; v6.6.10: правка №18.6 — маркер «первого релиза» (first_type) пишется только для релиза строго раньше источника тегов (<= → < во всех точках: скан по кешу, _later_rescan, автообновление каталога, finalize_release); гигиена: маркер без строго более раннего кандидата при релизе той же даты стирается — кейс Sprouted (first_type «Single» при тегах от LP той же даты) больше не воспроизводится; строка «первая дата — релиз» не врёт при равных датах; v6.6.9: правка №18.3–18.5 — ретрай none-кеша Beatport при пустом каталожнике; ленивый кандидат не строит каталог при подтверждённом офлайн-треке; тег artist/USLT/композитор от имени файла, а не от сплющенной кеш-записи; «(Single)» в USLT при EP/LP убран; v6.6.8: правка №17 — полный ключ артиста первым в скане: разрез «&» остаётся для ПОИСКА (коллаб может жить на сольном релизе участника), но сетевая сборка каталога идёт по полному имени, а разрезанные части стали ленивыми кандидатами как фиты (кеш + счётчик порога) — «Gabriel»-монстр на 100 запросов больше не собирается; точное совпадение имени артиста приоритетнее same_artist-подстроки при выборе из выдачи musicArtist; метка [EP]/[LP] в имени альбома главнее счётчика треков (Kinetic Cinema [EP] — EP, а не LP; исключение: [Single] при 3 треках — Apple-случай, исправляется в EP, как в v6.4; для VA-сборников метка не главнее is_compilation); v6.6.7: правка №16 — каталоги коллабораций алиасятся по artistId: свежий каталог с тем же штампом под другим ключом («GLXY & DRS», «GLXY & Degs», «GLXY & Halogenix» — один и тот же artistId GLXY) переиспользуется без сети и без паузы 10 с; сообщения о переезде тегов называют трек и отличают переезд от подтверждения на том же релизе; v6.6.5: правка №13 — сверка каталога по artistId работает и на кеш-попадании: artistId берётся lookup'ом по trackId (один запрос) и сохраняется в cache.json — следующие прогоны сверяются без запроса; v6.6.4: правка №12 — каталог артиста сверяется с artistId трека из резолва (жанр судьёй не служит: у iTunes жанры расставляет дистрибьютор, одноимённые артисты могут совпасть по жанру); чужой одноимённый каталог пересобирается по ID трека, каталог штампуется artist_id, записи релизов — aid; v6.6.3: правка №11 — фолбэк альбома для Beatport-патча больше не глотает NameError: album на момент вызова обогащения не определён, из-за чего каталожник брался от одноимённого сингла; правка №10 — продолжения-треки (Pt. II, Part 2) в скане каталога считаются другим треком, а не совпадением (пара дат «Don't Tell» больше не уезжает в 28 May 2021); v6.6.2: правка №7 — альбом из кеша передаётся Beatport-патчу как фолбэк, когда альбома в файле нет (каталожник больше не берётся от одноимённого сингла); правка №8 — убраны дубли строк лога «Обложка: из кэша» и «Тип релиза» (пометка «из кеша релиза» теперь в одной строке); правка №9 — сбой загрузки bp_patch печатается в шапке прогона, а не глотается молча; v6.6.1: правка №6.1 — ремикс-подсказка альбома не отбрасывается молча, а передается Beatport-патчу под проверкой треклиста; кандидат названия берется из тега файла; v6.6: правка №6 — зеркальный маркер (Single)/(EP) из файла сверяется с датой релиза (совпала — флаг не поднимается); бронь «1 слот вместо N» только при подтверждённой паре дат (second_released/first_type); v6.5: правка №5 — контракт «альбом в файле» сквозь finalize_release (misматч Single/EP -> один повторный заход в фолбэк альбома с отыгрышем compilation_single_override); v6.4: альбом-кеш (треклисты альбомов/сборников на диске, TTL 30 дней; офлайн-поиск трека в кеш-сборнике до сети; офлайн-lookup треклиста по collectionId); каталог-first (офлайн-скан до сети); полный скан релизов с треком; теги от первого альбома; лейбл через «/»; досмотр кэша later_checked; автообновление кэша из каталога; TTL 6 дней; допуск ±3 с; Apple «- Single» у 3-трековых EP исправляется в EP; типы релизов по числу треков; дедуп дублей каталогов; SSL-фолбэк обложек; повторы треклистов при сборке каталога — неполный каталог не кешируется; лимит каталога 200 релизов; маркер (Single)/(EP) в Released — только при отличии от типа релиза; автопауза 403 с бюджетом и отложкой файлов; гэп 3 с и окно 20 запросов к iTunes; пауза 20 с после сборки каталога; каталог, собранный в прогоне, не пересобирается; ленивые фиты — каталог из кеша, сборка на пороге повторов; автообновление кэша принимает более раннюю дату; ключи брони по collectionId с легаси-фолбэком по имени; кеш типа релиза по collectionId; нормализация жанра и альбомного артиста из RU-стора; честные сообщения обложек; файл без номера трека — в «Не найдено»"
+SCRIPT_VERSION = (
+    "v6.7: правка №30 — (№30, bp_patch) устранена маскировка сноса пары дат свежим штампом: "
+    "предштамп data[\"pv\"] = _PV_STAMP перед _apply (cache-маршрут и сетевой маршрут) убран — "
+    "штамп стоял ДО вердикта pair-чека и делал _stale_pair ложью, из-за чего фантомная пара "
+    "переживала вердикт «раннего не найдено» (кейс Para — IKR: фантом «9 октября» выжил после "
+    "Beatport-проверки); теперь _apply сам сносит неподтверждённую пару, возвращает дату на релиз "
+    "и штампует на обоих исходах; легитимные пары (кейс Kung Fu Jive) каждый прогон честно "
+    "переписываются свежим вердиктом — регрессии нет; "
+    "(№30, тегер №2) при pair_checked_no_early чистятся не только файловая вторая дата, "
+    "но и поля пары в data (second_released, single_confirmed, first_type) — страховка для "
+    "офлайн-маршрутов; "
+    "(№30, тегер №3) антифантом в _ep_single_reverse: дата EP, взятая из карточки релиза, "
+    "помечается ep_from_card; кандидаты раннего сингла той же коллекции (collectionId) или той же "
+    "трековой записи (trackId) пропускаются в сетевом поиске и в обоих каталоговых переборах "
+    "(это трековая запись самого EP, а не «сингл»); потолок треков кандидата смягчён tc > 6 → tc > 2 "
+    "(настоящая карточка сингла — 1–2 трека); ветка «дата трека раньше даты EP» распознаёт фантом "
+    "преордера и возвращает дату на карточку релиза без записи пары; "
+    "(№30, тегер №4) антифантом в finalize_release: дата трековой записи той же коллекции "
+    "не попадает в all_dated, res_d < first_d берёт этот флаг под гвард — фантомная ранняя дата и "
+    "маркер first_type «EP» при раннем сингле больше не воспроизводятся; в ветке «пары нет» "
+    "заодно чистится single_confirmed; "
+    "(№30, тегер №5) убран дубль вызова _fetch_itunes_catalog в _fetch_catalog_live — "
+    "каждая сборка каталога дешевле вдвое (включая монстров на 91 релиз); "
+    "(№30, тегер №6) алиасы имён артистов: хелперы _alias_pin / _artist_aid_for_name / "
+    "_catalog_by_aid / _alias_copy_catalog; пин написания имени (и ведущего артиста коллаба) за "
+    "artistId ставится в _catalog_sync_artist — только из доверенного источника (artistId из "
+    "карточки трека файла) и на artistId-маршруте _fetch_catalog_live (по-именная сборка может "
+    "resolve-нуть чужого одноимённика — закреплять нельзя); перед сборкой каталога по имени — "
+    "проверка пина: artistId уже закреплён → каталог переиспользуется без сети и без паузы "
+    "(сборка по имени с риском чужого одноимённика не выполняется в принципе: кейсы «Para» "
+    "1305366492 и «Myriad» 1435373169); в ветке одноимённика _catalog_sync_artist перед "
+    "пересборкой — копирование свежего каталога по artistId (кейс Firepower: 53 запр. -> 0, "
+    "соло-файлы коллабов — в ноль); записи alias: безопасны для всех сканеров кеша — проходят "
+    "скреры _sanitize_catalog_dates и _heal_catalog_types пустыми циклами, TTL-проверки их не "
+    "задевают; ошибочный пин самолечится — каждый файл перепроверяет artistId и перезаписывает; "
+    "эффект прогона Para: 167 запр. -> 2 на четыре файла, дата EP чистая 20.11.2026 без пары, "
+    "один общий слот EP; прогон на старом кеше дал тот же результат — патчи не зависят от свежести кеша; "
+
+    "v6.6.15: Bandcamp — фолбэк-парсер exclusive-страниц (data-tralbum пуст: "
+    "треклист/дата/обложка из видимой разметки, оба порядка даты), "
+    "фолбэки номера трека (tracknum → позиция в trackinfo → видимый треклист); "
+
+    "v6.6.14: №21.1 — вторая дата из файла/кеша ПОЗЖЕ первой при пустом single_confirmed "
+    "сверяется офлайн со свежим каталогом артиста; релиза с этим треком и этой датой нет — "
+    "дата не пишется и не хранится в кеше (кейс «Spend It All»: в теги попала дата "
+    "промо-поста Dispatch вместо релиза); каталог недоступен — дата не трогается; "
+    "compilation-файлы пропускаются, как в later_rescan; "
+
+    "правка №19.1–19.5 — (№19.1) неудачная сборка каталога по имени запоминается за прогон "
+    "и не повторяется (кейс «Genic & Gusto»: три попытки по имени перед artistId-сборкой), "
+    "строка «сохранён» печатается и на artistId-маршруте; "
+    "(№19.2) кандидат пары дат обязан нести всех артистов файла; "
+    "(№19.3) приоритет кандидата с ожидаемой датой — подтверждён в сортировке _search_release_all (dr), "
+    "без правок; "
+    "(№19.4) диагностика: имя/id/дата релиза-источника в строке «добрал» Beatport, "
+    "при паре дат — имя и артисты раннего релиза, отклонённые по артистам кандидаты видны в логе; "
+    "(№19.5) file_dur уходит в bp_enrich_release, треки пары дат сверяются по времени ±3 с; "
+
+    "v6.6.11: правка №19 — секундомер: счётчик HTTP-запросов (iTunes/Beatport/прочее) и паузы "
+    "в итог прогона, пофайловая строка «сеть: N запр. / пауза M с» после каждого файла; "
+    "контрфактическая экономия сети: алиас каталога по artistId печатает «сэкономлено ~N запр.» "
+    "(мера — реальная стоимость сборки build_req, у старых записей оценка ~2 запр./релиз, минимум 20), "
+    "офлайн-пропуски ленивых кандидатов (№18.4) считаются по порогу повторов в памяти прогона; "
+    "итог: строка «Сеть: X запр. (...)» и «Сэкономлено сетью (оценка)»; "
+
+    "v6.6.10: правка №18.6 — маркер «первого релиза» (first_type) пишется только для релиза "
+    "строго раньше источника тегов (<= → < во всех точках: скан по кешу, _later_rescan, "
+    "автообновление каталога, finalize_release); гигиена: маркер без строго более раннего кандидата "
+    "при релизе той же даты стирается — кейс Sprouted (first_type «Single» при тегах от LP той же даты) "
+    "больше не воспроизводится; строка «первая дата — релиз» не врёт при равных датах; "
+
+    "v6.6.9: правка №18.3–18.5 — ретрай none-кеша Beatport при пустом каталожнике; "
+    "ленивый кандидат не строит каталог при подтверждённом офлайн-треке; "
+    "тег artist/USLT/композитор от имени файла, а не от сплющенной кеш-записи; "
+    "«(Single)» в USLT при EP/LP убран; "
+
+    "v6.6.8: правка №17 — полный ключ артиста первым в скане: разрез «&» остаётся для ПОИСКА "
+    "(коллаб может жить на сольном релизе участника), но сетевая сборка каталога идёт по полному имени, "
+    "а разрезанные части стали ленивыми кандидатами как фиты (кеш + счётчик порога) — "
+    "«Gabriel»-монстр на 100 запросов больше не собирается; "
+    "точное совпадение имени артиста приоритетнее same_artist-подстроки при выборе из выдачи musicArtist; "
+    "метка [EP]/[LP] в имени альбома главнее счётчика треков (Kinetic Cinema [EP] — EP, а не LP; "
+    "исключение: [Single] при 3 треках — Apple-случай, исправляется в EP, как в v6.4; "
+    "для VA-сборников метка не главнее is_compilation); "
+
+    "v6.6.7: правка №16 — каталоги коллабораций алиасятся по artistId: свежий каталог с тем же штампом "
+    "под другим ключом («GLXY & DRS», «GLXY & Degs», «GLXY & Halogenix» — один и тот же artistId GLXY) "
+    "переиспользуется без сети и без паузы 10 с; сообщения о переезде тегов называют трек "
+    "и отличают переезд от подтверждения на том же релизе; "
+
+    "v6.6.5: правка №13 — сверка каталога по artistId работает и на кеш-попадании: "
+    "artistId берётся lookup'ом по trackId (один запрос) и сохраняется в cache.json — "
+    "следующие прогоны сверяются без запроса; "
+
+    "v6.6.4: правка №12 — каталог артиста сверяется с artistId трека из резолва "
+    "(жанр судьёй не служит: у iTunes жанры расставляет дистрибьютор, одноимённые артисты могут "
+    "совпасть по жанру); чужой одноимённый каталог пересобирается по ID трека, "
+    "каталог штампуется artist_id, записи релизов — aid; "
+
+    "v6.6.3: правка №11 — фолбэк альбома для Beatport-патча больше не глотает NameError: "
+    "album на момент вызова обогащения не определён, из-за чего каталожник брался от одноимённого сингла; "
+    "правка №10 — продолжения-треки (Pt. II, Part 2) в скане каталога считаются другим треком, "
+    "а не совпадением (пара дат «Don't Tell» больше не уезжает в 28 May 2021); "
+
+    "v6.6.2: правка №7 — альбом из кеша передаётся Beatport-патчу как фолбэк, когда альбома в файле нет "
+    "(каталожник больше не берётся от одноимённого сингла); "
+    "правка №8 — убраны дубли строк лога «Обложка: из кэша» и «Тип релиза» "
+    "(пометка «из кеша релиза» теперь в одной строке); "
+    "правка №9 — сбой загрузки bp_patch печатается в шапке прогона, а не глотается молча; "
+
+    "v6.6.1: правка №6.1 — ремикс-подсказка альбома не отбрасывается молча, "
+    "а передается Beatport-патчу под проверкой треклиста; кандидат названия берется из тега файла; "
+
+    "v6.6: правка №6 — зеркальный маркер (Single)/(EP) из файла сверяется с датой релиза "
+    "(совпала — флаг не поднимается); бронь «1 слот вместо N» только при подтверждённой паре дат "
+    "(second_released/first_type); "
+
+    "v6.5: правка №5 — контракт «альбом в файле» сквозь finalize_release "
+    "(misматч Single/EP -> один повторный заход в фолбэк альбома с отыгрышем compilation_single_override); "
+
+    "v6.4: альбом-кеш (треклисты альбомов/сборников на диске, TTL 30 дней; офлайн-поиск трека "
+    "в кеш-сборнике до сети; офлайн-lookup треклиста по collectionId); каталог-first (офлайн-скан до сети); "
+    "полный скан релизов с треком; теги от первого альбома; лейбл через «/»; досмотр кэша later_checked; "
+    "автообновление кэша из каталога; TTL 6 дней; допуск ±3 с; Apple «- Single» у 3-трековых EP "
+    "исправляется в EP; типы релизов по числу треков; дедуп дублей каталогов; SSL-фолбэк обложек; "
+    "повторы треклистов при сборке каталога — неполный каталог не кешируется; лимит каталога 200 релизов; "
+    "маркер (Single)/(EP) в Released — только при отличии от типа релиза; автопауза 403 с бюджетом "
+    "и отложкой файлов; гэп 3 с и окно 20 запросов к iTunes; пауза 20 с после сборки каталога; "
+    "каталог, собранный в прогоне, не пересобирается; ленивые фиты — каталог из кеша, сборка на пороге "
+    "повторов; автообновление кэша принимает более раннюю дату; ключи брони по collectionId "
+    "с легаси-фолбэком по имени; кеш типа релиза по collectionId; нормализация жанра и альбомного "
+    "артиста из RU-стора; честные сообщения обложек; файл без номера трека — в «Не найдено»"
+)
 print(f"=== Автотегирование — {SCRIPT_VERSION} ===")
+
 
 COVER_SIZE = 1200
 DUR_TOL = 3              # допуск при сверке длительности файла и трека из поиска
@@ -261,8 +387,6 @@ CAT_DUR_TOL = 3          # допуск при сверке с каталого�
 CAT_DUR_NEAR = 10        # расхождения 3–10 с не участвуют в выборе, но видны в логе
 ARTIST_CACHE_VERSION = 3 # версия формата artist_cache.json (v3: + лейбл и жанр релиза)
 DEBUG = False  # True — печатать подробную диагностику [DEBUG]
-MUSICBRAINZ_USER_AGENT = "AutoTagger/1.0 (spectra1408@gmail.com)"
-# set_useragent выполнен в блоке try импорта musicbrainzngs
 
 MONTHS = ["January", "February", "March", "April", "May", "June", "July",
           "August", "September", "October", "November", "December"]
@@ -1087,7 +1211,6 @@ def _yutipy_search(klass, artist, title, source):
 def yutipy_itunes(artist, title):
     if itunes_blocked(): return None, False
     return _yutipy_search(Itunes, artist, title, "iTunes")
-def yutipy_deezer(artist, title): return (None, None)  # [отключено]
 
 # ---------------------------------------------------------------- iTunes API Fallbacks
 
@@ -1676,7 +1799,7 @@ def itunes_api_search(artist, title, album=None, fallback_artist=None):
 
     return None, False
 
-# ---------------------------------------------------------------- прямой Deezer API
+# ---------------------------------------------------------------- Bandcamp (последний резерв)
 
 _QUALITY_TOKENS = {"original", "radio", "extended", "club", "album", "instrumental",
                    "main", "short", "single", "clean", "explicit", "continuous", "dj", "dub"}
@@ -1699,85 +1822,835 @@ def _strip_quality_suffix(s):
     out = " ".join(toks[:j + 1])
     return out if out else s
 
-def deezer_api_search(artist, title, album=None):
-    return (None, None)  # [отключено]
-    """Независимый источник: поиск по артисту и треку, лейбл — из карточки альбома."""
-    t_s = simplify_search_term(_strip_feat(title))
-    if not t_s: return None, False
-    a_s = simplify_search_term(artist or "")
+import html as _htmllib
 
-    queries = []
-    if a_s:
-        queries.append(f'artist:"{a_s}" track:"{t_s}"')
-        queries.append(f"{a_s} {t_s}")
-    queries.append(t_s)
-    # Каталоги часто хранят трек без микс-суффикса («Looking For That» против
-    # «Looking For That (Original Mix)») — добавляем варианты без суффикса.
-    t_q = _strip_quality_suffix(t_s)
-    if t_q and t_q != t_s:
-        if a_s:
-            queries.append(f'artist:"{a_s}" track:"{t_q}"')
-            queries.append(f"{a_s} {t_q}")
-        queries.append(t_q)
-    for f in extract_feats(title):
-        f_s = simplify_search_term(f)
-        if f_s:
-            queries.append(f'artist:"{f_s}" track:"{t_s}"')
+_BC_PAGE_CACHE = {}
 
-    best = None
-    for q in queries:
-        data = get_json("https://api.deezer.com/search?" + urllib.parse.urlencode({"q": q, "limit": 25}))
-        results = (data or {}).get("data") or []
-        for tr in results:
-            tr_artist = ((tr.get("artist") or {}).get("name")) or ""
-            tr_title = tr.get("title") or ""
-            if not tr_title: continue
-            r = compare_release(tr_title, title)
-            if r is None: continue
-            if artist and not same_artist(tr_artist, artist): continue
+def _bc_post_json(url, payload):
+    """POST к Bandcamp API: GET-версия autocomplete отдаёт 404, рабочая — POST."""
+    try:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except Exception as e:
+        print(f"  Сеть: ошибка POST {url.split('?')[0]} ({e.__class__.__name__}: {e})")
+        return None
 
-            alb = tr.get("album") or {}
-            alb_title = alb.get("title") or ""
+_BC_AC_CACHE = {}
+_BC_ROOT_CACHE = {}
+_BC_API_CACHE = {}
 
-            # Если в файле есть альбом, даем приоритет совпадению
-            album_match = 1
-            if album and compare_release(alb_title, album):
-                album_match = 0
+def _bc_ac(q):
+    """Autocomplete (POST) с кешем на прогон: одинаковые запросы не повторяются.
+    Попутно запоминает корневой домен артиста (у KOAN Sound — music.koansound.com)."""
+    key = (q or "").strip().lower()
+    if key in _BC_AC_CACHE:
+        return _BC_AC_CACHE[key]
+    data = _bc_post_json(
+        "https://bandcamp.com/api/bcsearch_public_api/1/autocomplete_elastic",
+        {"search_text": q or "", "search_filter": "", "full_page": False, "fan_id": None},
+    )
+    res = (data or {}).get("auto", {}).get("results") or []
+    _BC_AC_CACHE[key] = res
+    for r in res:
+        if isinstance(r, dict) and r.get("type") == "b":
+            nm = str(r.get("name") or "").strip().lower()
+            root = str(r.get("item_url_root") or "").strip().rstrip("/")
+            if nm and root.startswith("http") and nm not in _BC_ROOT_CACHE:
+                _BC_ROOT_CACHE[nm] = root
+    return res
 
-            cover = alb.get("cover_xl") or alb.get("cover_big") or alb.get("cover_medium") or ""
-            if cover and "1000x1000" in str(cover):
-                cover = str(cover).replace("1000x1000", f"{COVER_SIZE}x{COVER_SIZE}")
+_BC_HTTP_RE = re.compile(r"http", re.I)
 
-            key = (album_match, r, 0 if has_remix_marker(tr_title) == has_remix_marker(title) else 1)
-            if best is None or key < best[0]:
-                best = (key, tr, tr_artist, tr_title, alb, cover)
-        if best and best[0][0] == 0: # Нашли точное совпадение альбома
+def _bc_norm_url(u):
+    """Нормализация URL: срез query, разворот двойной склейки вида
+    https://x.bandcamp.comhttps://x.bandcamp.com/track/y (item_url_path бывает
+    уже полным URL)."""
+    u = (u or "").strip().split("?")[0]
+    i = u.find("http", 1)
+    if i > 0:
+        u = u[i:]
+    return u.rstrip("/")
+
+def _bc_slugify(name):
+    """Слаг в стиле Bandcamp: нижний регистр, дефисы; метки [EP]/(LP) срезаны
+    отдельным проходом (вариант с ними отдаёт _bc_album_slugs)."""
+    s = (name or "").lower()
+    s = re.sub(r"[\[\(\{][^)\]\}]*[)\]\}]", " ", s)
+    s = re.sub(r"[^a-z0-9]+", "-", s)
+    return s.strip("-")
+
+def _bc_subdomains(artist):
+    """Корневые домены артиста по имени: слитно (koansound) и через дефис
+    (koan-sound) — autocomplete не индексирует всех артистов, а поддомен
+    собирается прямо из имени."""
+    s = re.sub(r"[^a-z0-9]+", " ", (artist or "").lower()).strip()
+    out = []
+    for u in (s.replace(" ", ""), s.replace(" ", "-")):
+        if u:
+            url = f"https://{u}.bandcamp.com"
+            if url not in out:
+                out.append(url)
+    return out
+
+def _bc_album_slugs(album):
+    """Варианты слага альбома: без метки («glyph») и с ней («glyph-ep») —
+    Bandcamp встречает оба варианта пути."""
+    out = []
+    base = _bc_slugify(album)
+    if base:
+        out.append(base)
+    m = re.search(r"[\[\(]([^\]\)]+)[\]\)]", album or "")
+    if m:
+        withmark = _bc_slugify((album or "").replace(m.group(0), " ")) + "-" + _bc_slugify(m.group(1))
+        withmark = withmark.strip("-")
+        if withmark and withmark not in out:
+            out.append(withmark)
+    return out[:3]
+
+_BC_HOST_RE = re.compile(r"https?://([A-Za-z0-9-]+\.bandcamp\.com)", re.I)
+
+def _bc_artist_known_root(artist):
+    """Корневой домен артиста из autocomplete-кеша (кастомные домены важны:
+    item_url_root бывает music.<name>.com, а не <name>.bandcamp.com)."""
+    if not artist:
+        return None
+    return _BC_ROOT_CACHE.get(artist.strip().lower())
+
+def _bc_artist_roots(artist, limit=4):
+    """Домены артистов из autocomplete (POST с кешем) — резерв, если прямые
+    поддомены по имени не открылись."""
+    out = []
+    for r in _bc_ac(artist or ""):
+        if not isinstance(r, dict):
+            continue
+        root = _bc_norm_url(str(r.get("item_url_root") or ""))
+        if root.startswith("http") and root not in out:
+            out.append(root)
+        if len(out) >= limit:
             break
+    return out
 
-    if not best: return None, False
-    _, tr, tr_artist, tr_title, alb, cover = best
+def _bc_album_urls(artist, album, a_s, album_s):
+    """Кандидаты-URL релиза: корень из autocomplete (если уже известен), затем
+    прямые зонды (поддомен по имени + слаг альбома), затем поддомены из
+    autocomplete, затем слаг-варианты."""
+    urls = []
+    roots = []
+    kr = _bc_artist_known_root(artist)
+    if kr:
+        roots.append(kr)
+    for r in (_bc_subdomains(artist) if artist else []):
+        if r not in roots:
+            roots.append(r)
+    for r in (_bc_artist_roots(artist) if artist else []):
+        if r not in roots:
+            roots.append(r)
+    for r in roots:
+        for sl in _bc_album_slugs(album or album_s):
+            u = _bc_norm_url(r + "/album/" + sl)
+            if u not in urls:
+                urls.append(u)
+    return urls
 
-    release_date = tr.get("release_date") or ""
-    label = ""
-    nb_tracks = alb.get("nb_tracks")
-    alb_id = alb.get("id")
-    if alb_id:
-        alb_info = get_json(f"https://api.deezer.com/album/{alb_id}") or {}
-        label = (alb_info.get("label") or "").strip()
-        release_date = release_date or alb_info.get("release_date") or ""
-        nb_tracks = nb_tracks or alb_info.get("nb_tracks")
+def _bc_track_urls(artist, title, t_s):
+    """Кандидаты-URL трека: корень из autocomplete (если уже известен), затем
+    прямые зонды (поддомен по имени + слаг трека), затем поддомены из
+    autocomplete."""
+    urls = []
+    slugs = []
+    for s in (_bc_slugify(title), _bc_slugify(t_s)):
+        if s and s not in slugs:
+            slugs.append(s)
+    roots = []
+    kr = _bc_artist_known_root(artist)
+    if kr:
+        roots.append(kr)
+    for r in (_bc_subdomains(artist) if artist else []):
+        if r not in roots:
+            roots.append(r)
+    for r in (_bc_artist_roots(artist) if artist else []):
+        if r not in roots:
+            roots.append(r)
+    for r in roots:
+        for sl in slugs:
+            u = _bc_norm_url(r + "/track/" + sl)
+            if u not in urls:
+                urls.append(u)
+    return urls
 
+_BC_RELEASE_URL_RE = re.compile(r'href="(https?://[A-Za-z0-9-]+\.bandcamp\.com/(?:album|track)/[^"#?]+)"', re.I)
+_BC_ALBUM_LINK_RE = re.compile(r'href="(https?://[^"]+/album/[^"#?]+)"', re.I)
+_BC_TAG_RE = re.compile(r'<a[^>]*class="tag[^"]*"[^>]*>([^<]+)</a>', re.I)
+_BC_MONTH_MAP = {name.lower()[:3]: i + 1 for i, name in enumerate(MONTHS)}
+
+def _bc_get_html(url):
+    """HTML страницы Bandcamp с кешем на прогон (get_json кеширует только JSON)."""
+    if url in _BC_PAGE_CACHE:
+        return _BC_PAGE_CACHE[url]
+    raw = http_get(url)
+    if raw is None:
+        return None
+    txt = raw.decode("utf-8", "replace")
+    _BC_PAGE_CACHE[url] = txt
+    return txt
+
+def _bc_search_candidates(q, kind):
+    """Кандидаты-страницы релизов: autocomplete API (POST-версия — GET умер с 404)
+    + резерв HTML-поиск. Фильтр по пути /album/ или /track/ — типы в выдаче
+    Bandcamp плавают между версиями API. До 6 URL."""
+    out = []
+    for r in _bc_ac(q):
+        if not isinstance(r, dict):
+            continue
+        path = str(r.get("item_url_path") or "")
+        root = str(r.get("item_url_root") or "")
+        u = _bc_norm_url(path if path.startswith("http") else root + path)
+        if (kind == "album" and "/album/" not in u) or (kind == "track" and "/track/" not in u):
+            continue
+        if u not in out:
+            out.append(u)
+    html_txt = _bc_get_html("https://bandcamp.com/search?q=" + urllib.parse.quote(q)
+                            + "&item_type=" + ("a" if kind == "album" else "t"))
+    for m in _BC_RELEASE_URL_RE.finditer(html_txt or ""):
+        u = _bc_norm_url(m.group(1).replace("&amp;", "&"))
+        ok = ("/album/" in u) if kind == "album" else ("/track/" in u)
+        if ok and u not in out:
+            out.append(u)
+    return out[:6]
+
+def _bc_parse_tralbum(html_txt, url=""):
+    """data-tralbum со страницы релиза → dict. Четыре эшелона: JSON в одинарных
+    кавычках, в двойных (эскейпы), <script id="tralbum-data">, и фолбэк по
+    видимой разметке — для exclusive-страниц, где data-tralbum не отдаётся."""
+    if not html_txt:
+        return None
+    # эшелон 1: data-tralbum='...'
+    m = re.search(r"data-tralbum='(.*?)'", html_txt, re.S)
+    if m:
+        try:
+            tr = json.loads(_htmllib.unescape(m.group(1)))
+            if isinstance(tr, dict) and tr.get("item_type") in ("album", "track"):
+                return tr
+        except Exception:
+            pass
+    # эшелон 2: data-tralbum="..." (&quot;-эскейпы)
+    m = re.search(r'data-tralbum="(.*?)"', html_txt, re.S)
+    if m:
+        raw = m.group(1).replace("&quot;", '"').replace("&#39;", "'")
+        try:
+            tr = json.loads(_htmllib.unescape(raw))
+            if isinstance(tr, dict) and tr.get("item_type") in ("album", "track"):
+                return tr
+        except Exception:
+            pass
+    # эшелон 3: <script id="tralbum-data" type="application/json">
+    m = re.search(r'<script[^>]*\bid="tralbum-data"[^>]*>(.*?)</script>', html_txt, re.S | re.I)
+    if m:
+        try:
+            tr = json.loads(_htmllib.unescape(m.group(1)))
+            if isinstance(tr, dict) and tr.get("item_type") in ("album", "track"):
+                return tr
+        except Exception:
+            pass
+    # эшелон 4: фолбэк по видимой разметке
+    return _bc_fallback_tralbum(html_txt, url)
+
+
+def _bc_fallback_tralbum(html_txt, url):
+    """№23: разбор видимой разметки страницы, когда data-tralbum пуст
+    (exclusive-релизы Bandcamp). Треки — из строк треклиста (track-title +
+    ближайшая длительность), название/артист — из заголовка страницы,
+    дата — из строки «released ...» (оба порядка слов), обложка — из og:image.
+    Для track-страниц защита: если треков в разметке несколько — не принимаем."""
+    if not html_txt:
+        return None
+    is_track = "/track/" in (url or "")
+    page_title, page_artist = "", ""
+    m = re.search(r"<title[^>]*>([^<]+)</title>", html_txt)
+    if m:
+        parts = [_htmllib.unescape(p).strip() for p in m.group(1).split("|")]
+        if parts and parts[0]:
+            page_title = parts[0]
+            if len(parts) > 1 and parts[1]:
+                page_artist = parts[1]
+    rows, seen = [], set()
+    for row in re.split(r"<tr[^>]*>", html_txt):
+        if "track-title" not in row:
+            continue
+        m_t = re.search(r'class="track-title[^"]*"[^>]*>([^<]+)', row)
+        if not m_t:
+            continue
+        t_name = _htmllib.unescape(m_t.group(1)).strip()
+        if not t_name or t_name in seen:
+            continue
+        m_d = re.search(r'(?<!\d)(\d{1,2}):(\d{2})(?!\d)', row)
+        dur = int(m_d.group(1)) * 60 + int(m_d.group(2)) if m_d else None
+        if dur is not None and dur > 7200:
+            dur = None  # слишком долго для трека — случайное время в тексте
+        seen.add(t_name)
+        rows.append({"title": t_name, "duration": dur, "artist": page_artist, "id": None})
+    if not rows:
+        return None
+    if is_track and len(rows) > 1:
+        return None
+    rel_date = ""
+    m = re.search(r'released\s+([A-Za-z]+\s+\d{1,2},\s*\d{4}|\d{1,2}\s+[A-Za-z]+\s+\d{4})', html_txt)
+    if m:
+        d = m.group(1).strip()
+        dm = re.match(r"([A-Za-z]+)\s+(\d{1,2}),?\s*(\d{4})", d)
+        if dm and _BC_MONTH_MAP.get(dm.group(1).lower()[:3]):
+            d = f"{int(dm.group(2))} {dm.group(1)} {dm.group(3)}"
+        rel_date = d
+    art_id = None
+    m = re.search(r'<meta[^>]*property="og:image"[^>]*content="([^"]+)"', html_txt)
+    if not m:
+        m = re.search(r'<meta[^>]*content="([^"]+)"[^>]*property="og:image"', html_txt)
+    if m:
+        ma = re.search(r"/img/a(\d+)_", m.group(1))
+        if ma:
+            art_id = int(ma.group(1))
     return {
-        "artistName": tr_artist, "trackName": tr_title,
-        "collectionName": alb.get("title", "") or "",
-        "releaseDate": release_date,
-        "artworkUrl100": cover,
-        "trackNumber": tr.get("track_position"), "trackCount": nb_tracks,
-        "copyright": label, "primaryGenreName": "",
-        "duration": tr.get("duration"),
-        "source": "Deezer API",
-        "trackId": str(tr.get("id") or ""), "collectionId": str(alb_id or ""),
-    }, False
+        "item_type": "track" if is_track else "album",
+        "artist": page_artist,
+        "album_title": "" if is_track else page_title,
+        "current": {"title": page_title, "artist": page_artist,
+                    "release_date": rel_date, "art_id": art_id},
+        "trackinfo": rows,
+        "id": None,
+        "art_id": art_id,
+    }
+
+
+def _bc_track_nums_from_html(html_txt):
+    """№23: карта «название трека → номер» из видимого треклиста страницы:
+    в строках треклиста class="track-number">N. рядом с track-title."""
+    out = {}
+    if not html_txt:
+        return out
+    for row in re.split(r"<tr[^>]*>", html_txt):
+        if "track-title" not in row:
+            continue
+        m_n = re.search(r'class="track-number[^"]*"[^>]*>\s*(\d+)', row)
+        m_t = re.search(r'class="track-title[^"]*"[^>]*>([^<]+)', row)
+        if m_n and m_t:
+            t = _htmllib.unescape(m_t.group(1)).strip()
+            if t and t not in out:
+                out[t] = int(m_n.group(1))
+    return out
+
+def _bc_load_release(url):
+    html_txt = _bc_get_html(url)
+    tr = _bc_parse_tralbum(html_txt, url)
+    if not tr or tr.get("item_type") not in ("album", "track"):
+        return None, html_txt
+    return tr, html_txt
+
+def _bc_artist_of(tr):
+    return str(tr.get("artist") or (tr.get("current") or {}).get("artist") or "").strip()
+
+def _bc_album_title(tr):
+    cur = tr.get("current") or {}
+    return str(tr.get("album_title") or cur.get("title") or "").strip()
+
+def _bc_pick_track(tr, title):
+    for t in tr.get("trackinfo") or []:
+        if not isinstance(t, dict):
+            continue
+        t_title = str(t.get("title") or "").strip()
+        if t_title and compare_release(t_title, title):
+            return t
+    return None
+
+def _bc_date_to_iso(s):
+    s = (s or "").strip()
+    m = re.match(r"(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})", s)
+    if m:
+        mo = _BC_MONTH_MAP.get(m.group(2).lower()[:3])
+        if mo:
+            try:
+                return datetime.date(int(m.group(3)), mo, int(m.group(1))).isoformat()
+            except ValueError:
+                return ""
+    d = _parse_date(s)
+    return d.isoformat() if d else ""
+
+def _bc_tag_genre(html_txt):
+    for tag in _BC_TAG_RE.findall(html_txt or ""):
+        pg = prettify_genre(tag.strip())
+        if pg and pg.lower() not in COARSE_GENRES:
+            return pg
+    return ""
+
+def _bc_entry_from(tr, track, html_txt):
+    cur = tr.get("current") or {}
+    artist_name = _bc_artist_of(tr)
+    track_name = str(track.get("title") or "").strip()
+    if tr.get("item_type") == "track" and not artist_name:
+        artist_name = str(track.get("artist") or artist_name).strip()
+    dur = track.get("duration")
+    try:
+        dur = float(dur)
+    except (TypeError, ValueError):
+        dur = None
+    if dur is not None and (dur <= 0 or dur >= 36000):
+        dur = None
+    num = track.get("tracknum")
+    try:
+        num = int(num)
+    except (TypeError, ValueError):
+        num = None
+    tinfo = [t for t in tr.get("trackinfo") or [] if isinstance(t, dict)]
+    if not num:
+        # №23: tracknum не отдался — позиция трека в trackinfo
+        try:
+            num = tinfo.index(track) + 1
+        except ValueError:
+            num = None
+    if not num:
+        # №23: последняя опора — номер из видимого треклиста страницы
+        num = _bc_track_nums_from_html(html_txt).get(track_name) or None
+    if num is not None and num < 1:
+        num = None
+    cnt = len(tinfo) or num
+    if num and cnt and num > cnt:
+        cnt = num
+    art_id = tr.get("art_id") or cur.get("art_id")
+    return {
+        "artistName": artist_name,
+        "trackName": track_name,
+        "collectionName": _bc_album_title(tr),
+        "releaseDate": _bc_date_to_iso(cur.get("release_date") or tr.get("album_release_date")
+                                       or cur.get("publish_date") or ""),
+        "artworkUrl100": (f"https://f4.bcbits.com/img/a{art_id}_0.jpg" if art_id else ""),
+        "trackNumber": num,
+        "trackCount": cnt if tr.get("item_type") == "album" else None,
+        "copyright": str(cur.get("copyright") or "").strip(),
+        "primaryGenreName": _bc_tag_genre(html_txt),
+        "duration": dur,
+        "source": "Bandcamp",
+        "trackId": str(track.get("id") or ""),
+        "collectionId": str(tr.get("id") or ""),
+    }
+
+
+def _bc_api_tralbum(band_id, tralbum_id, ttype):
+    """Мобильный API tralbum_details — первоисточник данных: точный track_num,
+    release_date, теги. Работает и для exclusive-релизов (проверено вживую)."""
+    u = ("https://bandcamp.com/api/mobile/24/tralbum_details?tralbum_type=%s&tralbum_id=%s&band_id=%s"
+         % (ttype, tralbum_id, band_id))
+    raw = http_get(u)
+    if raw is None:
+        return None
+    try:
+        d = json.loads(raw.decode("utf-8", "replace"))
+    except Exception:
+        return None
+    if not isinstance(d, dict) or d.get("error"):
+        return None
+    return d
+
+_BC_BANDID_CACHE = {}
+
+def _bc_api_band_id(artist, html_txt=None):
+    """band_id артиста: сначала из HTML найденной страницы, затем autocomplete
+    (POST): band-запись несёт id, альбомные/трековые — band_id. Кеш на прогон."""
+    if html_txt:
+        m = re.search(r'data-band-id="(\d+)"', html_txt) or re.search(r'"band_id"\s*:\s*(\d+)', html_txt)
+        if m:
+            try:
+                bid = int(m.group(1))
+                _BC_BANDID_CACHE[(artist or "").strip().lower()] = bid
+                return bid
+            except ValueError:
+                pass
+    a = (artist or "").strip().lower()
+    if not a:
+        return None
+    if a in _BC_BANDID_CACHE:
+        return _BC_BANDID_CACHE[a]
+    bid = None
+    res = _bc_ac(artist)
+    for r in res:
+        if isinstance(r, dict) and r.get("type") == "b" and str(r.get("name") or "").strip().lower() == a:
+            bid = r.get("id")
+            break
+    if bid is None:
+        for r in res:
+            if (isinstance(r, dict) and r.get("type") in ("a", "t")
+                    and str(r.get("band_name") or "").strip().lower() == a):
+                bid = r.get("band_id")
+                break
+    try:
+        bid = int(bid)
+    except (TypeError, ValueError):
+        bid = None
+    _BC_BANDID_CACHE[a] = bid
+    return bid
+
+def _bc_api_enrich(ent, html_txt=None):
+    """Добор из API tralbum_details: точный номер трека и дата. Заполняет ТОЛЬКО
+    пустые поля — логика EP/сингла и дат выше не трогается. Ошибки сети молча
+    оставляют entry как есть."""
+    if not isinstance(ent, dict):
+        return ent
+    try:
+        band_id = _bc_api_band_id(ent.get("artistName"), html_txt)
+        if not band_id:
+            return ent
+        trid = None
+        try:
+            trid = int(ent.get("collectionId") or 0) or None
+        except (TypeError, ValueError):
+            trid = None
+        if not trid:
+            return ent
+        m = re.search(r'"item_type"\s*:\s*"(a|t)"', html_txt or "")
+        ttype = m.group(1) if m else ("a" if ent.get("trackCount") else "t")
+        d = _bc_api_tralbum(band_id, trid, ttype)
+        if not d:
+            return ent
+        if not ent.get("trackNumber"):
+            want = (ent.get("trackName") or "").strip().lower()
+            num = None
+            for tr in d.get("tracks") or []:
+                if isinstance(tr, dict) and str(tr.get("title") or "").strip().lower() == want:
+                    try:
+                        num = int(tr.get("track_num"))
+                    except (TypeError, ValueError):
+                        num = None
+                    break
+            if not num:
+                tracks = d.get("tracks") or []
+                if len(tracks) == 1:
+                    try:
+                        num = int(tracks[0].get("track_num"))
+                    except (TypeError, ValueError):
+                        num = None
+            if num:
+                ent["trackNumber"] = num
+                print(f"  Bandcamp: API: номер трека {num}")
+        # №24: жанр — гео-теги (города) жанром не являются; у API-тегов есть isloc
+        tags_api = [t for t in (d.get("tags") or []) if isinstance(t, dict) and (t or {}).get("name")]
+        nonloc = [str(t["name"]).strip() for t in tags_api if not t.get("isloc")]
+        locs = {str(t["name"]).strip().lower() for t in tags_api if t.get("isloc")}
+        cur_g = str(ent.get("primaryGenreName") or "").strip()
+        pg = _bc_pick_genre(nonloc)
+        if pg:
+            if not cur_g:
+                ent["primaryGenreName"] = pg
+                print(f"  Bandcamp: API: жанр {pg}")
+            elif cur_g.lower() in locs and pg.lower() != cur_g.lower():
+                print(f"  Bandcamp: API: жанр {cur_g} — это гео-тег, меняю на {pg}")
+                ent["primaryGenreName"] = pg
+            if not locs or cur_g.lower() in locs or not cur_g:
+                # №24: запоминаем не-гео теги для bandcamp_genre (без новых запросов)
+                _key = ((ent.get("artistName") or "").lower(), (ent.get("collectionName") or "").lower(),
+                        (ent.get("trackName") or "").lower())
+                if all(_key):
+                    _BC_API_CACHE[_key] = nonloc
+        if not ent.get("releaseDate") and d.get("release_date"):
+            try:
+                g = time.gmtime(int(d["release_date"]))
+                ent["releaseDate"] = "%04d-%02d-%02d" % (g.tm_year, g.tm_mon, g.tm_mday)
+                print(f"  Bandcamp: API: дата {ent['releaseDate']}")
+            except (TypeError, ValueError, OverflowError):
+                pass
+    except Exception as e:
+        print(f"  Bandcamp: API: пропуск добора ({e.__class__.__name__})")
+    return ent
+
+def _bc_api_candidates(artist, q, kind):
+    """Кандидаты-релизы из autocomplete: (tralbum_id, band_id, url). Отбираем
+    записи нужного типа, чей артист совпадает с искомым."""
+    out = []
+    want_a = (artist or "").strip()
+    for r in _bc_ac(q):
+        if not isinstance(r, dict) or r.get("type") != ("a" if kind == "album" else "t"):
+            continue
+        try:
+            trid = int(r.get("id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not trid:
+            continue
+        if want_a and not same_artist(str(r.get("band_name") or ""), want_a):
+            continue
+        path = str(r.get("item_url_path") or "")
+        root = str(r.get("item_url_root") or "")
+        u = _bc_norm_url(path if path.startswith("http") else root + path)
+        if (kind == "album" and "/album/" not in u) or (kind == "track" and "/track/" not in u):
+            continue
+        try:
+            bid = int(r.get("band_id") or 0) or None
+        except (TypeError, ValueError):
+            bid = None
+        trip = (trid, bid, u)
+        if trip not in out:
+            out.append(trip)
+    return out
+
+def _bc_entry_from_api(d, track_row, kind):
+    """Entry из ответа tralbum_details — тот же словарь, что даёт _bc_entry_from."""
+    if not isinstance(d, dict) or d.get("error"):
+        return None
+    band = d.get("band") or {}
+    artist_name = str(d.get("tralbum_artist") or band.get("name") or "").strip()
+    track_name = str((track_row or {}).get("title") or "").strip()
+    if kind == "track" and not artist_name:
+        artist_name = str((track_row or {}).get("band_name") or artist_name).strip()
+    try:
+        dur = float((track_row or {}).get("duration"))
+    except (TypeError, ValueError):
+        dur = None
+    if dur is not None and (dur <= 0 or dur >= 36000):
+        dur = None
+    try:
+        num = int((track_row or {}).get("track_num"))
+    except (TypeError, ValueError):
+        num = None
+    tracks = [t for t in (d.get("tracks") or []) if isinstance(t, dict)]
+    cnt = len(tracks) or num
+    if num and cnt and num > cnt:
+        cnt = num
+    art_id = d.get("art_id")
+    date_iso = ""
+    try:
+        g = time.gmtime(int(d.get("release_date")))
+        date_iso = "%04d-%02d-%02d" % (g.tm_year, g.tm_mon, g.tm_mday)
+    except (TypeError, ValueError, OverflowError):
+        date_iso = ""
+    album_name = str(d.get("album_title") or d.get("title") or "").strip()
+    tags_raw = [t for t in (d.get("tags") or []) if isinstance(t, dict) and (t or {}).get("name")]
+    tags = [str(t["name"]).strip() for t in tags_raw]
+    islocs = [bool(t.get("isloc")) for t in tags_raw]
+    # №24: гео-теги (города) жанром не считаем — Bristol не жанр
+    genre = _bc_pick_genre(tags, islocs)
+    ent = {
+        "artistName": artist_name,
+        "trackName": track_name,
+        "collectionName": album_name,
+        "releaseDate": date_iso,
+        "artworkUrl100": (f"https://f4.bcbits.com/img/a{art_id}_0.jpg" if art_id else ""),
+        "trackNumber": num,
+        "trackCount": cnt if kind == "album" else None,
+        "copyright": "",
+        "primaryGenreName": genre,
+        "duration": dur,
+        "source": "Bandcamp",
+        "trackId": str((track_row or {}).get("track_id") or ""),
+        "collectionId": str(d.get("id") or ""),
+    }
+    if tags and album_name and track_name:
+        # №24: в кеш жанра — только не-гео теги (город жанром быть не должен)
+        _BC_API_CACHE[(artist_name.lower(), album_name.lower(), track_name.lower())] = \
+            [t for t, l in zip(tags, islocs) if not l]
+    return ent
+
+def _bc_api_try(artist, title, album, kind):
+    """API-первый путь: autocomplete даёт (band_id, tralbum_id) → tralbum_details
+    отдаёт полный JSON без единого захода на HTML-страницу. Для индексируемых
+    релизов это закрывает всю задачу; exclusive-релизы в autocomplete не видны —
+    их подбирает ветка HTML-зондов ниже."""
+    a_s = simplify_search_term(artist or "")
+    if kind == "album":
+        if not (album and a_s):
+            return None
+        alb_s = simplify_search_term(album)
+        cands = _bc_api_candidates(artist, a_s + " " + alb_s, "album")
+        if not cands:
+            cands = _bc_api_candidates(artist, alb_s, "album")
+    else:
+        t_s = simplify_search_term(_strip_feat(title))
+        if not t_s:
+            return None
+        cands = _bc_api_candidates(artist, (a_s + " " + t_s).strip(), "track")
+        if not cands:
+            cands = _bc_api_candidates(artist, t_s, "track")
+    for trid, bid, url in cands[:6]:
+        bid = bid or _bc_api_band_id(artist)
+        if not bid:
+            continue
+        ttype = "a" if kind == "album" else "t"
+        d = _bc_api_tralbum(bid, trid, ttype)
+        if not d:
+            continue
+        tracks = [t for t in (d.get("tracks") or []) if isinstance(t, dict)]
+        track = None
+        for t in tracks:
+            if compare_release(str(t.get("title") or ""), title):
+                track = t
+                break
+        if track is None:
+            continue
+        if kind == "track" and d.get("album_id"):
+            # у трека добираем родительский релиз: номер и счётчик точнее там
+            d2 = _bc_api_tralbum(bid, d["album_id"], "a")
+            if d2:
+                for t in [x for x in (d2.get("tracks") or []) if isinstance(x, dict)]:
+                    if str(t.get("title") or "") == str(track.get("title") or ""):
+                        ent = _bc_entry_from_api(d2, t, "album")
+                        if ent and _result_valid(ent):
+                            print(f"  Bandcamp: API: релиз «{ent['collectionName']}» — трек «{ent['trackName']}»")
+                            return ent
+                        break
+        ent = _bc_entry_from_api(d, track, kind)
+        if ent and _result_valid(ent):
+            label = "релиз" if kind == "album" else "трек"
+            print(f"  Bandcamp: API: {label} «{ent['trackName'] if kind == 'track' else ent['collectionName']}»")
+            return ent
+    return None
+
+def _bc_pick_genre(tags, isloc=None):
+    """№24: жанр из тегов Bandcamp. Гео-теги (города: Bristol и т.п.) жанром не
+    считаются вовсе — у API-тегов есть isloc; без него опираемся на порядок
+    (не-гео теги идут первыми). Среди не-гео: не-грубый тег важнее грубого."""
+    if isloc is None:
+        isloc = [False] * len(tags)
+    pool = [t for t, l in zip(tags, isloc) if not l]
+    first = ""
+    for tag in pool:
+        pg = prettify_genre((tag or "").strip())
+        if not pg:
+            continue
+        if pg.lower() not in COARSE_GENRES:
+            return pg
+        if not first:
+            first = pg
+    return first
+
+def _bc_api_cached_genre(artist, album, title):
+    """Жанр из API-ответов этого прогона — без новых запросов."""
+    for (ca, cal, ct), tags in _BC_API_CACHE.items():
+        if cal and album and compare_release(cal, clean_album(album)) \
+                and (not artist or same_artist(ca, artist)):
+            for tag in tags:
+                pg = prettify_genre(tag)
+                if pg and pg.lower() not in COARSE_GENRES:
+                    return pg
+    if title:
+        for (ca, cal, ct), tags in _BC_API_CACHE.items():
+            if ct and compare_release(ct, title) and (not artist or same_artist(ca, artist)):
+                for tag in tags:
+                    pg = prettify_genre(tag)
+                    if pg and pg.lower() not in COARSE_GENRES:
+                        return pg
+    return ""
+
+def bandcamp_search(artist, title, album=None):
+    """Последний резерв: если iTunes/artist-hop/yutipy/суффиксы ничего не дали —
+    прямой поиск по страницам релизов Bandcamp. С альбомом — ищем релиз и матчим
+    трек в треклисте; без альбома — трек, затем добираем его альбом (номер,
+    счётчик, дата, жанр). Лейбл/каталожник Bandcamp в структурированном виде не
+    отдаёт — их не пишем."""
+    t_s = simplify_search_term(_strip_feat(title))
+    if not t_s:
+        return None, False
+    a_s = simplify_search_term(artist or "")
+    album_s = simplify_search_term(clean_album(album)) if album else ""
+    tried = set()
+
+    def _artist_ok(tr):
+        bc_artist = _bc_artist_of(tr)
+        return not (artist and bc_artist and not same_artist(bc_artist, artist))
+
+    if album_s and a_s:
+        ent_api = _bc_api_try(artist, title, album or album_s, "album")
+        if ent_api:
+            return ent_api, False
+        urls = _bc_album_urls(artist, album, a_s, album_s)
+        for u in _bc_search_candidates(a_s + " " + album_s, "album"):
+            if u not in urls:
+                urls.append(u)
+        for url in urls:
+            if url in tried:
+                continue
+            tried.add(url)
+            print(f"  Bandcamp: пробую {url}")
+            tr, html_txt = _bc_load_release(url)
+            if not tr or not _artist_ok(tr):
+                continue
+            track = _bc_pick_track(tr, title)
+            if track:
+                ent = _bc_entry_from(tr, track, html_txt)
+                ent = _bc_api_enrich(ent, html_txt)
+                if _result_valid(ent):
+                    print(f"  Bandcamp: релиз «{ent['collectionName']}» — трек «{ent['trackName']}»")
+                    return ent, False
+    ent_api = _bc_api_try(artist, title, None, "track")
+    if ent_api:
+        return ent_api, False
+    track_urls = _bc_track_urls(artist, title, t_s)
+    for q in ((a_s + " " + t_s) if a_s else t_s, t_s):
+        for u in _bc_search_candidates(q, "track"):
+            if u not in track_urls:
+                track_urls.append(u)
+    for url in track_urls:
+        if url in tried:
+            continue
+        tried.add(url)
+        print(f"  Bandcamp: пробую {url}")
+        tr, html_txt = _bc_load_release(url)
+        if not tr or not _artist_ok(tr):
+            continue
+        if tr.get("item_type") == "track":
+            # у трек-страницы нет счётчика релиза — добираем его альбом
+            m = _BC_ALBUM_LINK_RE.search(html_txt or "")
+            if m:
+                tr2, html2 = _bc_load_release(m.group(1).replace("&amp;", "&"))
+                if tr2 and _bc_pick_track(tr2, title):
+                    tr, html_txt = tr2, html2
+        track = _bc_pick_track(tr, title)
+        if track:
+            ent = _bc_entry_from(tr, track, html_txt)
+            ent = _bc_api_enrich(ent, html_txt)
+            if _result_valid(ent):
+                print(f"  Bandcamp: найден трек «{ent['trackName']}»")
+                return ent, False
+    return None, False
+
+def bandcamp_genre(artist, title, album=None):
+    """Жанр из тегов Bandcamp — уточнение грубого жанра. Страницы, скачанные
+    bandcamp_search в этом прогоне, берутся из кеша — повторного трафика нет."""
+    t_s = simplify_search_term(_strip_feat(title))
+    a_s = simplify_search_term(artist or "")
+    album_s = simplify_search_term(clean_album(album)) if album else ""
+
+    def _artist_ok(tr):
+        bc_artist = _bc_artist_of(tr)
+        return not (artist and bc_artist and not same_artist(bc_artist, artist))
+
+    g_cached = _bc_api_cached_genre(artist, album, title)
+    if g_cached:
+        return g_cached
+    if album_s and a_s:
+        urls = _bc_album_urls(artist, album, a_s, album_s)
+        for u in _bc_search_candidates(a_s + " " + album_s, "album"):
+            if u not in urls:
+                urls.append(u)
+        for url in urls[:4]:
+            tr, html_txt = _bc_load_release(url)
+            if tr and _artist_ok(tr):
+                g = _bc_tag_genre(html_txt)
+                if g:
+                    return g
+    track_urls = _bc_track_urls(artist, title, t_s)
+    for q in ((a_s + " " + t_s) if a_s else t_s, t_s):
+        for u in _bc_search_candidates(q, "track"):
+            if u not in track_urls:
+                track_urls.append(u)
+    for url in track_urls[:4]:
+        tr, html_txt = _bc_load_release(url)
+        if tr and _artist_ok(tr):
+            g = _bc_tag_genre(html_txt)
+            if g:
+                return g
+    return ""
 
 # ---------------------------------------------------------------- ежегодные компиляции
 
@@ -2067,7 +2940,7 @@ _RTYPE_MAP = {"single": "Single", "ep": "EP", "album": "Album", "lp": "Album",
               "compile": "Compilation", "compilation": "Compilation"}
 
 def _norm_release_type(rtype, n, tracks=None):
-    """Тип релиза по числу треков: Single с 3+ треками — это EP (Apple и Deezer
+    """Тип релиза по числу треков: Single с 3+ треками — это EP (Apple
     помечают короткие EP как «single»). Понижения типов нет."""
     try: n = int(n or 0)
     except (TypeError, ValueError): n = 0
@@ -2204,6 +3077,80 @@ def _itunes_track_artist_id(track_id):
     _TRACK_ARTIST_ID[key] = None
     return None
 
+def _same_release_col(c, res):
+    """№30: кандидат — та же коллекция (или та же трековая запись), что и res.
+    Фантом даты преордера живёт НА ТРЕКОВОЙ ЗАПИСИ самого релиза: трек «IKR»
+    в RU-стор несёт 9 октября при карточке релиза 20 ноября. Такая запись —
+    не «более ранний релиз», и в выборку дат она попадать не должна."""
+    cid = str(res.get("collectionId") or "")
+    tid = str(res.get("trackId") or "")
+    if cid and str(c.get("cid") or c.get("collectionId") or "") == cid:
+        return True
+    if tid and str(c.get("track_id") or c.get("trackId") or "") == tid:
+        return True
+    return False
+
+def _alias_pin(name, aid):
+    """№30: закрепляет написание имени артиста за его artistId в artist_cache.json.
+    Пин ставится только из доверенного источника — artistId из карточки трека
+    самого файла (_catalog_sync_artist) или из artistId-маршрута сборки каталога.
+    Записи alias:* не содержат releases и не участвуют в сканах каталога
+    (фильтры перебора требуют ключей a: и наличия releases)."""
+    if not name or not aid: return
+    key = f"alias:{norm_rel(name)}"
+    ent = _load_artist_cache().get(key)
+    if isinstance(ent, dict) and str(ent.get("aid") or "") == str(aid):
+        return
+    _load_artist_cache()[key] = {"aid": str(aid)}
+    _save_artist_cache()
+
+def _artist_aid_for_name(name):
+    """№30: возвращает закреплённый за именем artistId или None."""
+    ent = _load_artist_cache().get(f"alias:{norm_rel(name)}")
+    if isinstance(ent, dict):
+        aid = ent.get("aid")
+        if aid: return str(aid)
+    return None
+
+def _catalog_by_aid(aid):
+    """№30: свежий каталог (TTL) с данным штампом artist_id. Тот же критерий,
+    что у алиас-поиска правки №16: версия, дата fetched, наличие релизов."""
+    for _k, _e in _load_artist_cache().items():
+        if not (str(_k).startswith("a:") and isinstance(_e, dict)):
+            continue
+        if str(_e.get("artist_id") or "") != str(aid):
+            continue
+        _fetched = _parse_date(_e.get("fetched") or "")
+        if _fetched and (datetime.date.today() - _fetched).days < ARTIST_CACHE_TTL_DAYS \
+                and (_e.get("releases") or []):
+            return _e
+    return None
+
+def _alias_copy_catalog(artist, aid, _alias):
+    """№30: копирует собранный каталог под ключ текущего имени без сети.
+    Общая логика алиаса №16 и алиаса одноимённика: копия перетирает старую
+    запись ключа (в том числе каталог чужого одноимённика)."""
+    key = f"a:{norm_rel(artist)}"
+    _load_artist_cache()[key] = {
+        "version": ARTIST_CACHE_VERSION,
+        "fetched": _alias.get("fetched") or datetime.date.today().isoformat(),
+        "releases": list(_alias.get("releases") or []),
+        "artist_id": str(aid)}
+    _save_artist_cache()
+    # №19: контрфактическая экономия — сколько стоила бы сборка этого
+    # каталога из сети. Если исходный каталог собирался в этом мире
+    # уже с патчем №19, у него записана реальная стоимость (build_req);
+    # старые записи оцениваем грубо: ~2 запр. на релиз, минимум 20.
+    try: _save_n = int(_alias.get("build_req") or 0)
+    except (TypeError, ValueError): _save_n = 0
+    if not _save_n:
+        _save_n = max(20, 2 * len(_alias.get("releases") or []))
+    _REQ_SAVED["req"] += _save_n
+    _REQ_SAVED["alias"] += 1
+    print(f"  Каталог «{artist}»: алиас по artistId {aid} — каталог уже собран под другим ключом, сеть не трогаю (сэкономлено ~{_save_n} запр.)")
+    _ARTIST_JUST_BUILT.add(norm_rel(artist))
+    _cache_update_from_catalog(artist, _alias.get("releases") or [])
+
 def _catalog_sync_artist(artist, res):
     """Правка №12: каталог артиста сверяется с artistId трека, а не по имени.
     Жанр судьёй не служит: у iTunes жанры расставляет дистрибьютор —
@@ -2214,7 +3161,7 @@ def _catalog_sync_artist(artist, res):
     по ID трека (lookup по ID — поиск по имени пропускается)."""
     if not res: return
     s_src = str(res.get("source") or "")
-    if "Deezer" in s_src or "MusicBrainz" in s_src:
+    if "Bandcamp" in s_src:
         return  # не-iTunes источники: их ID несовместимы с iTunes lookup
     aid = res.get("artistId")
     if not aid and res.get("trackId"):
@@ -2224,6 +3171,18 @@ def _catalog_sync_artist(artist, res):
         if cn and "various" in cn.lower(): return  # сборник: artistId там компилятора
         aid = (_itunes_collection_card(res.get("collectionId")) or {}).get("artistId")
     if not aid: return
+    # №30: закрепляем написание имени за artistId трека — доверенный источник.
+    # Ведущий артист коллаба («Para» из «Para & Brief») пинится тем же aid:
+    # соло-файлы коллаба дальше находят каталог без сети. Ошибочный пин
+    # самолечится: _catalog_sync_artist каждого файла перепроверяет aid по
+    # карточке трека и перезаписывает пин.
+    _alias_pin(artist, aid)
+    try:
+        _lead = (split_artists(artist) or [""])[0]
+    except Exception:
+        _lead = ""
+    if _lead and _lead != artist:
+        _alias_pin(_lead, aid)
     key = f"a:{norm_rel(artist)}"
     ent = _load_artist_cache().get(key)
     if not isinstance(ent, dict) or not (ent.get("releases") or []):
@@ -2239,38 +3198,10 @@ def _catalog_sync_artist(artist, res):
             # Свежий каталог с тем же штампом копируется под новый ключ без
             # сети: коллаборации одного артиста больше не собирают каталог
             # заново (по 20+ запросов и пауза 10 с на каждый ключ).
-            _alias = None
-            for _k2, _e2 in _load_artist_cache().items():
-                if not (str(_k2).startswith("a:") and isinstance(_e2, dict)):
-                    continue
-                if str(_e2.get("artist_id") or "") != str(aid):
-                    continue
-                _fetched = _parse_date(_e2.get("fetched") or "")
-                if _fetched and (datetime.date.today() - _fetched).days < ARTIST_CACHE_TTL_DAYS \
-                        and (_e2.get("releases") or []):
-                    _alias = _e2
-                    break
             _CAT_SYNC_LOCK.add(norm_rel(artist))
+            _alias = _catalog_by_aid(aid)
             if _alias:
-                _load_artist_cache()[key] = {
-                    "version": ARTIST_CACHE_VERSION,
-                    "fetched": _alias.get("fetched") or datetime.date.today().isoformat(),
-                    "releases": list(_alias.get("releases") or []),
-                    "artist_id": str(aid)}
-                _save_artist_cache()
-                # №19: контрфактическая экономия — сколько стоила бы сборка этого
-                # каталога из сети. Если исходный каталог собирался в этом мире
-                # уже с патчем №19, у него записана реальная стоимость (build_req);
-                # старые записи оцениваем грубо: ~2 запр. на релиз, минимум 20.
-                try: _save_n = int(_alias.get("build_req") or 0)
-                except (TypeError, ValueError): _save_n = 0
-                if not _save_n:
-                    _save_n = max(20, 2 * len(_alias.get("releases") or []))
-                _REQ_SAVED["req"] += _save_n
-                _REQ_SAVED["alias"] += 1
-                print(f"  Каталог «{artist}»: алиас по artistId {aid} — каталог уже собран под другим ключом, сеть не трогаю (сэкономлено ~{_save_n} запр.)")
-                _ARTIST_JUST_BUILT.add(norm_rel(artist))
-                _cache_update_from_catalog(artist, _alias.get("releases") or [])
+                _alias_copy_catalog(artist, aid, _alias)
             else:
                 print(f"  Каталог «{artist}»: каталога нет — собираю по artistId трека ({aid})")
                 _fetch_catalog_live(artist, artist_id=aid)
@@ -2286,6 +3217,12 @@ def _catalog_sync_artist(artist, res):
     if norm_rel(artist) in _CAT_SYNC_LOCK:
         return aid  # в этом прогоне уже пересобирали — не дублируем
     _CAT_SYNC_LOCK.add(norm_rel(artist))
+    # №30: каталог с этим artistId уже собран под другим именем — одноимённик
+    # не нужен, копируем без сети (кейс «Firepower»: 53 запр. -> 0)
+    _alias = _catalog_by_aid(aid)
+    if _alias:
+        _alias_copy_catalog(artist, aid, _alias)
+        return aid
     print(f"  Каталог «{artist}»: найден одноимённый артист — artistId каталога "
           f"({stamp or 'нет штампа'}) ≠ artistId трека ({aid}) — пересобираю по ID трека")
     _fetch_catalog_live(artist, artist_id=aid)
@@ -2373,64 +3310,6 @@ def _fetch_itunes_catalog(artist_name, artist_id=None):
         })
     return out, meta
 
-def _fetch_deezer_catalog(artist_name):
-    return [], {"notes": [], "skipped": 0, "incomplete": False}  # [отключено]
-    """Каталог релизов артиста из Deezer (search/artist + albums + карточки релизов).
-    Возвращает (список релизов, meta) — как у iTunes-сборки: meta["incomplete"]
-    означает «часть каталога не получена, кешировать нельзя»."""
-    out = []
-    meta = {"incomplete": False, "notes": [], "skipped": 0}
-    def _mark(note):
-        meta["incomplete"] = True
-        if note: meta["notes"].append(note)
-    a_s = simplify_search_term(artist_name)
-    if not a_s: return out, meta
-    data, ok = _json_retry("https://api.deezer.com/search/artist?" + urllib.parse.urlencode({"q": a_s, "limit": 3}))
-    if not ok:
-        _mark("Каталог: Deezer не ответил (поиск артиста) — дискография Deezer пропущена")
-        return out, meta
-    aid = None
-    for r in (data or {}).get("data") or []:
-        if r.get("id") and same_artist(r.get("name", ""), artist_name):
-            aid = r["id"]; break
-    if not aid: return out, meta
-    albums, ok = _json_retry(f"https://api.deezer.com/artist/{aid}/albums?limit=200")
-    if not ok:
-        _mark("Каталог: Deezer не ответил (список альбомов) — дискография Deezer пропущена")
-        return out, meta
-    if len((albums or {}).get("data") or []) >= 200:
-        meta["notes"].append("Каталог: у артиста 200+ релизов в Deezer — список обрезан лимитом API, часть релизов может отсутствовать")
-    for alb in (albums or {}).get("data") or []:
-        aid2 = alb.get("id")
-        if not aid2: continue
-        card, ok = _json_retry(f"https://api.deezer.com/album/{aid2}")
-        if not card:
-            if not ok:
-                _mark(None)
-                meta["skipped"] += 1
-                print(f"    Каталог: релиз Deezer id={aid2} пропущен — карточка не получена")
-            continue
-        cover = card.get("cover_xl") or card.get("cover_big") or card.get("cover_medium") or ""
-        if cover and "1000x1000" in cover:
-            cover = cover.replace("1000x1000", f"{COVER_SIZE}x{COVER_SIZE}")
-        out.append({
-            "source": "Deezer", "rid": aid2,
-            "album": clean_album(card.get("title") or ""),
-            "artist": (card.get("artist") or {}).get("name") or "",
-            "date": str(card.get("release_date") or ""),
-            "n": card.get("nb_tracks") or 0,
-            "rtype": _norm_release_type(_RTYPE_MAP.get((card.get("record_type") or "").lower(), "Single"), card.get("nb_tracks") or 0),
-            "ctype": "",
-            "label": clean_label(card.get("label") or ""),
-            "genre": "",
-            "cover": cover,
-            "tracks": [{"title": t.get("title", ""),
-                        "pos": f"{t.get('track_position', '')}/{card.get('nb_tracks', '')}" if t.get("track_position") else "",
-                        "tid": t.get("id"),
-                        "dur": float(t.get("duration")) if t.get("duration") else None} for t in (card.get("tracks") or {}).get("data", [])],
-        })
-    return out, meta
-
 def _fetch_catalog_live(artist_name, artist_id=None):
     """Каталог артиста из сети + запись в дисковый кеш (обновляет дату fetched).
     Возвращает (релизы, incomplete). Неполный каталог (источник потерян, часть
@@ -2440,6 +3319,15 @@ def _fetch_catalog_live(artist_name, artist_id=None):
     # №19.1: сборка по имени, уже провалившаяся в этом прогоне, не повторяется —
     # как в кейсе «Genic & Gusto»: две попытки по имени перед artistId-сборкой.
     # artistId-маршрут (artist_id задан) не считается по-именным и не пропускается.
+    # №30: имя закреплено за artistId (алиасы) и каталог с этим artistId
+    # уже собран — by-name сборка с риском одноимённика не выполняется вовсе
+    if artist_id is None:
+        _pin_aid = _artist_aid_for_name(artist_name)
+        if _pin_aid:
+            _pin_cat = _catalog_by_aid(_pin_aid)
+            if _pin_cat:
+                _alias_copy_catalog(artist_name, _pin_aid, _pin_cat)
+                return list(_pin_cat.get("releases") or []), False
     if artist_id is None and norm_rel(artist_name) in _CATALOG_BYNAME_FAILED:
         if norm_rel(artist_name) not in _CATALOG_BYNAME_SKIP_NOTE:
             _CATALOG_BYNAME_SKIP_NOTE.add(norm_rel(artist_name))
@@ -2447,9 +3335,11 @@ def _fetch_catalog_live(artist_name, artist_id=None):
         return [], True
     _req0 = _REQ_TOTAL.get("itunes", 0) + _REQ_TOTAL.get("other", 0) + _bp_req_n()  # №19
     itunes, meta_i = _fetch_itunes_catalog(artist_name, artist_id)
-    deezer, meta_d = _fetch_deezer_catalog(artist_name)
-    rels = itunes + deezer
-    incomplete = meta_i.get("incomplete", False) or meta_d.get("incomplete", False)
+    # №30: дубль вызова удалён — второй сбор каталога перетирал первый
+    # (каждая сборка платила двойную цену)
+    meta_d = {"notes": [], "skipped": 0}
+    rels = itunes
+    incomplete = meta_i.get("incomplete", False)
     if incomplete:
         for note in meta_i.get("notes", []) + meta_d.get("notes", []):
             print(f"  {note}")
@@ -2463,6 +3353,10 @@ def _fetch_catalog_live(artist_name, artist_id=None):
             "artist_id": str(meta_i.get("artist_id") or artist_id or ""),
             "build_req": _REQ_TOTAL.get("itunes", 0) + _REQ_TOTAL.get("other", 0) + _bp_req_n() - _req0}  # №19: реальная стоимость сборки — алиас возьмёт её как меру экономии
         _save_artist_cache()
+        # №30: пин только на artistId-маршруте — по-именная сборка может
+        # resolve-нуть чужого одноимённика, закреплять её нельзя
+        if artist_id is not None:
+            _alias_pin(artist_name, artist_id)
         _cache_update_from_catalog(artist_name, rels)
         _ARTIST_JUST_BUILT.add(norm_rel(artist_name))
         # №19.1: строка «сохранён» печатается в самом месте сохранения —
@@ -2627,7 +3521,7 @@ def _match_in_catalog(rels, t_clean, file_dur=None):
             "label": rel.get("label") or "", "genre": rel.get("genre") or "",
         })
     # дедуп дублей: один релиз в каталогах нескольких артистов (Boss: iTunes у
-    # AFK + Deezer у Carbin) — остаётся запись с самой ранней датой
+    # iTunes у AFK и Carbin) — остаётся запись с самой ранней датой
     by_key = {}
     dedup = []
     for c in out:
@@ -2726,7 +3620,7 @@ def _scan_track_releases(artist, title, file_dur=None):
     return cands, complete
 
 def find_first_release_with_track(artist, title, file_dur=None):
-    """Самый ранний релиз артиста (Deezer + iTunes), где встречается этот трек.
+    """Самый ранний релиз артиста (iTunes), где встречается этот трек.
 
     Артист может быть коллаборацией: основные артисты проверяются первыми,
     фичи — следом. Список возвращается отсортированным по дате: самый
@@ -2950,7 +3844,6 @@ def _catalog_first(artist, title, album_clean, file_dur):
     return res, False
 
 # ============================================================================
-# v6.7 general fix
 # ПРАВКА №5 (v6.5) — контракт «альбом в файле» сквозь finalize_release
 # Проблема (кейс Emz — Free (Hoax Remix), HOSPITAL30): фолбэк альбома не сумел
 # взять трек из сборника (кеш альбома ещё не существовал — файл шёл первым),
@@ -2990,8 +3883,11 @@ def finalize_release(res, artist, title, file_dur=None, album_clean=""):
     res_d = _parse_date(res.get("releaseDate") or "")
 
     def _cd(c): return _parse_date(c.get("date") or "")
+    # №30: res — трековая запись той же коллекции, что уже есть в каталоге:
+    # её дата (шум преордера на уровне песни) не участвует в выборке дат
+    _same_col = any(_same_release_col(c, res) for c in cands)
     dated = sorted([c for c in cands if _cd(c)], key=_cd)
-    all_dated = [(_cd(c), c) for c in dated] + ([(res_d, None)] if res_d else [])
+    all_dated = [(_cd(c), c) for c in dated] + ([(res_d, None)] if res_d and not _same_col else [])
     all_dated.sort(key=lambda x: x[0].toordinal())
     first_d, first_c = all_dated[0]
     if first_c is None:
@@ -3036,7 +3932,7 @@ def finalize_release(res, artist, title, file_dur=None, album_clean=""):
     _tag_d = _cd(tag_c) if tag_c is not None else res_d
     out["first_type"] = (first_type if first_type in ("Single", "EP")
                          and _tag_d and first_d < _tag_d else "")
-    if res_d and res_d < first_d:
+    if res_d and not _same_col and res_d < first_d:
         out["releaseDate"] = format_released(res_d.isoformat())
         out["first_type"] = derive_type(clean_album(res.get("collectionName") or ""), res.get("trackCount"), "", False)
     else:
@@ -3047,6 +3943,8 @@ def finalize_release(res, artist, title, file_dur=None, album_clean=""):
         out["single_confirmed"] = 1
     else:
         out["second_released"] = ""
+        if out.get("single_confirmed"):
+            out["single_confirmed"] = ""  # №30: пары нет — и флага подтверждения нет
     if tag_c is not None:
         tag_d2 = _cd(tag_c)
         print(f"  Скан каталога: трек на {len(dated)} релиз(ах) — теги от «{tag_c['album']}» [{tag_c['type']}] "
@@ -3068,10 +3966,12 @@ def _ep_single_reverse(res, artist, title, album, n, file_dur=None):
     if not t_s:
         return res
     ep_date = ""
+    ep_from_card = False  # №30: дата EP взята из карточки релиза, а не из выдачи
     if res.get("collectionId") and str(res.get("source") or "").startswith("iTunes"):
         l_data = _itunes_lookup_collection(res.get("collectionId"))
         ep_date = str((_album_collection(l_data).get("releaseDate") or "").strip() or "")
         if ep_date:
+            ep_from_card = True
             print(f"  Дата EP: добрана из карточки релиза ({format_released(ep_date)})")
     if not ep_date:
         ep_date = str(_parse_date(res.get("releaseDate") or "") or "")
@@ -3086,6 +3986,8 @@ def _ep_single_reverse(res, artist, title, album, n, file_dur=None):
     cands0 = find_first_release_with_track(artist, title, file_dur)
     earlier0 = []
     for c in cands0:
+        if _same_release_col(c, res):  # №30: та же коллекция — не «ранний релиз»
+            continue
         cd = _parse_date(c["date"] or "")
         if cd and ep_d0 and cd < ep_d0:
             earlier0.append((cd, c))
@@ -3119,7 +4021,8 @@ def _ep_single_reverse(res, artist, title, album, n, file_dur=None):
             for tr in data.get("results") or []:
                 try: tc = int(tr.get("trackCount") or 0)
                 except (TypeError, ValueError): tc = 0
-                if tc > 6: continue
+                if tc > 2: continue  # №30: карточка сингла — 1-2 трека, 4+ это EP
+                if _same_release_col(tr, res): continue  # №30: фантом той же записи
                 if file_dur:  # одноимённый сингл: сверяем длительность
                     tr_dur = result_duration(tr)
                     if tr_dur and abs(tr_dur - file_dur) > DUR_TOL: continue
@@ -3139,6 +4042,8 @@ def _ep_single_reverse(res, artist, title, album, n, file_dur=None):
         cands = find_first_release_with_track(artist, title, file_dur)
         earlier = []
         for c in cands:
+            if _same_release_col(c, res):  # №30: та же коллекция — не «ранний релиз»
+                continue
             cd = _parse_date(c["date"] or "")
             if cd and ep_d and cd < ep_d:
                 earlier.append((cd, c))
@@ -3153,6 +4058,16 @@ def _ep_single_reverse(res, artist, title, album, n, file_dur=None):
             return out
         res_date = _parse_date(res.get("releaseDate") or "")
         if res_date and ep_d and res_date < ep_d:
+            if ep_from_card:
+                # №30: дата трековой записи РАНЬШЕ карточки релиза — фантом
+                # преордера на уровне песни (кейс «IKR»: RU-стор датировал трек
+                # 9 октября при карточке релиза 20 ноября; US-стор — 20 ноября).
+                # Карточка релиза авторитетнее: дату возвращаем на релиз,
+                # пару не пишем.
+                out = dict(res)
+                out["releaseDate"] = format_released(ep_d.isoformat())
+                print(f"  EP/LP: дата трековой записи ({format_released(res_date.isoformat())}) раньше карточки релиза — фантом преордера, дата возвращается на релиз")
+                return out
             out = dict(res)
             out["releaseDate"] = format_released(res_date.isoformat())
             out["second_released"] = format_released(ep_date)
@@ -3310,118 +4225,7 @@ def artist_ep_override(res, artist, title, file_dur=None):
     print(f"  Одноимённый сингл: EP/LP '{merged['collectionName']}' — альбом, исполнитель альбома, обложка, номер трека и тип из него; остальное — из сингла")
     return merged, True
 
-# ---------------------------------------------------------------- MusicBrainz
-
-def musicbrainz_search(artist, title):
-    return (None, None)  # [отключено]
-    global _MB_DOWN
-    if _MB_DOWN: return None, False
-    if not HAS_MB: return None, False
-    title_clean = _strip_feat(title)
-    title_s = simplify_search_term(title_clean)
-    if not title_s: return None, False
-
-    artists_to_try = []
-    if artist: artists_to_try.append(artist)
-    feats = extract_feats(title)
-    artists_to_try.extend(feats)
-
-    for a in artists_to_try:
-        artist_s = simplify_search_term(a)
-        if not artist_s: continue
-        try:
-            query = f'recording:"{title_s}" AND artist:"{artist_s}"'
-            result = musicbrainzngs.search_recordings(query=query, limit=10)
-        except Exception:
-            _MB_DOWN = True
-            break
-
-        for rec in result.get("recording-list", []):
-            rec_title = rec.get("title", "")
-            if not compare_release(rec_title, title_clean): continue
-
-            releases = rec.get("release-list", [])
-            if not releases: continue
-            release = releases[0]
-            label_name = ""
-            li = release.get("label-info-list", [])
-            if li: label_name = li[0].get("label", {}).get("name", "")
-            media = release.get("medium-list", [])
-            tn = tc = None
-            if media:
-                tc = media[0].get("track-count")
-                tl = media[0].get("track-list", [])
-                if tl: tn = tl[0].get("number")
-
-            rec_artist = ", ".join(x["artist"]["name"] if isinstance(x, dict) else str(x) for x in rec.get("artist-credit", []))
-            return {
-                "artistName": rec_artist, "trackName": rec_title,
-                "collectionName": release.get("title", ""),
-                "releaseDate": release.get("date", ""), "artworkUrl100": "",
-                "trackNumber": tn, "trackCount": tc, "copyright": label_name,
-                "length": rec.get("length"),
-                "source": "MusicBrainz",
-            }, False
-
-    if DEBUG: print(f"    [DEBUG] MusicBrainz: по артистам не нашли, ищу только по названию '{title_s}'...")
-    try:
-        query = f'recording:"{title_s}"'
-        result = musicbrainzngs.search_recordings(query=query, limit=25)
-    except Exception:
-        return None, False
-
-    best_rec = None
-    best_score = -1
-
-    for rec in result.get("recording-list", []):
-        rec_title = rec.get("title", "")
-        if not compare_release(rec_title, title_clean): continue
-
-        rec_artist = ", ".join(x["artist"]["name"] if isinstance(x, dict) else str(x) for x in rec.get("artist-credit", []))
-
-        artist_match = False
-        for a in artists_to_try:
-            if same_artist(rec_artist, a):
-                artist_match = True
-                break
-
-        score = 100 if artist_match else 1
-
-        releases = rec.get("release-list", [])
-        if not releases: continue
-        release = releases[0]
-
-        label_name = ""
-        li = release.get("label-info-list", [])
-        if li: label_name = li[0].get("label", {}).get("name", "")
-
-        if label_name: score += 50
-
-        if score > best_score:
-            best_score = score
-            media = release.get("medium-list", [])
-            tn = tc = None
-            if media:
-                tc = media[0].get("track-count")
-                tl = media[0].get("track-list", [])
-                if tl: tn = tl[0].get("number")
-
-            best_rec = {
-                "artistName": rec_artist, "trackName": rec_title,
-                "collectionName": release.get("title", ""),
-                "releaseDate": release.get("date", ""), "artworkUrl100": "",
-                "trackNumber": tn, "trackCount": tc, "copyright": label_name,
-                "length": rec.get("length"),
-                "source": "MusicBrainz",
-            }
-
-    if best_rec:
-        if DEBUG: print(f"    [DEBUG] MusicBrainz (лучший результат): '{best_rec['trackName']}' / {best_rec['artistName']}")
-        return best_rec, False
-
-    return None, False
-
-# ---------------------------------------------------------------- жанры из MusicBrainz
+# ---------------------------------------------------------------- жанры
 
 COARSE_GENRES = {"", "dance", "electronic", "electro", "pop", "rap", "hip-hop", "hip-hop/rap",
                  "hip hop", "танцевальная", "электроника", "unknown"}
@@ -3447,61 +4251,6 @@ def prettify_genre(g):
         g = g.replace(a, b)
     return g
 
-_MB_WARNED = False
-_MB_DOWN = False
-
-def musicbrainz_genre(artist, title):
-    return None  # [отключено]
-    global _MB_WARNED, _MB_DOWN
-    if _MB_DOWN: return ""
-    if not HAS_MB: return ""
-    title_clean = _strip_feat(title)
-    title_s = simplify_search_term(title_clean)
-    if not title_s: return ""
-    base_q = f'recording:"{title_s}"'
-    artist_parts = split_artists(artist) if artist else []
-    queries = []
-    if artist_parts:
-        queries.append(base_q + f' AND artist:"{simplify_search_term(artist_parts[0])}"')
-        if len(artist_parts) > 1:
-            queries.append(base_q + f' AND artist:"{simplify_search_term(artist_parts[-1])}"')
-    queries.append(base_q)
-
-    result = None
-    for q in queries:
-        try:
-            result = musicbrainzngs.search_recordings(query=q, limit=10)
-        except Exception as e:
-            _MB_DOWN = True
-            if not _MB_WARNED:
-                print(f"  MusicBrainz: недоступен ({e.__class__.__name__})")
-                _MB_WARNED = True
-            return ""
-        if result.get("recording-list"): break
-
-    rec = None
-    for r in result.get("recording-list", []):
-        if not compare_release(r.get("title", ""), title_clean): continue
-        if artist:
-            ra = ", ".join(x["artist"]["name"] if isinstance(x, dict) else str(x) for x in r.get("artist-credit", []))
-            if not same_artist(ra, artist): continue
-        rec = r; break
-    if not rec: return ""
-
-    try:
-        det = musicbrainzngs.get_recording_by_id(rec["id"], includes=["genres"])
-    except Exception:
-        return ""
-    rec_data = det.get("recording", {})
-    genres = [{"name": g.get("name", ""), "count": int(g.get("count", 0) or 0)}
-              for g in rec_data.get("genre-list", [])]
-    if not genres:
-        genres = [{"name": t.get("name", ""), "count": int(t.get("count", 0) or 0)}
-                  for t in rec_data.get("tag-list", [])]
-    if not genres: return ""
-    best = max(genres, key=lambda g: g["count"])
-    if not best["name"]: return ""
-    return prettify_genre(best["name"])
 
 # ---------------------------------------------------------------- unified search
 
@@ -3534,15 +4283,8 @@ def find_track_metadata(artist, title, album, fallback_artist=None, file_dur=Non
     tr, comp = itunes_api_search(artist, title, album, fallback_artist)
     if pick(tr, comp, "iTunes API"): return tr, comp, "iTunes API"
 
-    # --- 403 от iTunes: немедленный резерв — Deezer, затем MusicBrainz ---
+    # --- 403 от iTunes: пауза и повторный заход тем же запросом ---
     if itunes_blocked():
-        tr, comp = deezer_api_search(artist, title, album)
-        if pick(tr, comp, "Deezer API"): return tr, comp, "Deezer API"
-        if not _MB_DOWN and HAS_MB:
-            print("  → MusicBrainz...")
-            tr, comp = musicbrainz_search(artist, title)
-            if pick(tr, comp, "MusicBrainz"): return tr, comp, "MusicBrainz"
-        # Резерв пуст — пауза и повторный заход тем же запросом в iTunes.
         # Ретраи идут, пока суммарный бюджет ожидания не исчерпан; если
         # блокировка Apple всё ещё активна после бюджета — файл откладывается,
         # а не хоронится (флаг _PROCESS_NOW читается в process_file).
@@ -3558,23 +4300,14 @@ def find_track_metadata(artist, title, album, fallback_artist=None, file_dur=Non
                     break
                 attempt += 1
                 spent += wait
-                print(f"  iTunes: резерв ничего не дал — пауза {int(wait)} с, затем повтор №{attempt} в iTunes")
+                print(f"  iTunes: снова 403 — пауза {int(wait)} с, затем повтор №{attempt}")
                 _tracked_sleep(wait)
                 _ITUNES_BLOCK["until"] = 0.0  # сбрасываем блок, чтобы запрос ушёл в сеть
                 tr, comp = itunes_api_search(artist, title, album, fallback_artist)
                 if pick(tr, comp, "iTunes API (повтор)"): return tr, comp, "iTunes API"
                 if not itunes_blocked():
                     break  # iTunes ответил нормально (просто не нашёл) — дальше обычный конвейер
-                # Снова 403 — короткий резерв Deezer/MB, затем следующая пауза
-                tr, comp = deezer_api_search(artist, title, album)
-                if pick(tr, comp, "Deezer API"): return tr, comp, "Deezer API"
-                if not _MB_DOWN and HAS_MB:
-                    tr, comp = musicbrainz_search(artist, title)
-                    if pick(tr, comp, "MusicBrainz"): return tr, comp, "MusicBrainz"
         # fallback_res заполнен — продолжаем обычный конвейер, кандидат вернём в конце
-    else:
-        tr, comp = deezer_api_search(artist, title, album)
-        if pick(tr, comp, "Deezer API"): return tr, comp, "Deezer API"
 
     # --- Этап 2: artist-hop (ловит треки, которых нет в обычной выдаче) ---
     for a in [artist, fallback_artist] + extract_feats(title):
@@ -3583,30 +4316,23 @@ def find_track_metadata(artist, title, album, fallback_artist=None, file_dur=Non
         tr, comp = itunes_artist_fallback(a, title)
         if pick(tr, comp, "iTunes Artist"): return tr, comp, "iTunes Artist"
 
-    # --- Этап 3: MusicBrainz ---
-    if not _MB_DOWN and HAS_MB:
-        print("  → MusicBrainz...")
-        tr, comp = musicbrainz_search(artist, title)
-        if pick(tr, comp, "MusicBrainz"): return tr, comp, "MusicBrainz"
-
     # --- Этап 4: yutipy — последний рубеж (те же каталоги, что выше) ---
     if HAS_YUTIPY:
         print("  → yutipy iTunes...")
         tr, comp = yutipy_itunes(artist, title)
         if pick(tr, comp, "iTunes"): return tr, comp, "iTunes"
 
-        print("  → yutipy Deezer...")
-        tr, comp = yutipy_deezer(artist, title)
-        if pick(tr, comp, "Deezer"): return tr, comp, "Deezer"
-
     # --- Этап 5: запасной проход — расширенные версии часто живут отдельным треком ---
     if file_dur is not None:
         for suf in ("Extended", "Extended Mix"):
             print(f"  → Поиск с суффиксом «{suf}»...")
-            tr, comp = deezer_api_search(artist, f"{title} {suf}", album)
-            if pick(tr, comp, f"Deezer API ({suf})"): return tr, comp, f"Deezer API ({suf})"
             tr, comp = itunes_api_search(artist, f"{title} {suf}", album, fallback_artist)
             if pick(tr, comp, f"Itunes API ({suf})"): return tr, comp, f"Itunes API ({suf})"
+
+    # --- Этап 6: Bandcamp — самый последний резерв (тегер ничего не нашёл) ---
+    print("  → Bandcamp...")
+    tr, comp = bandcamp_search(artist, title, album)
+    if pick(tr, comp, "Bandcamp"): return tr, comp, "Bandcamp"
 
     if fallback_res:
         return fallback_res
@@ -4968,11 +5694,11 @@ def process_file(path):
     released = data.get("released") or format_released(date)
     genre = normalize_genre(data.get("genre") or "")
     if genre.lower() in COARSE_GENRES:
-        mb_genre = musicbrainz_genre(artist, title)
-        if mb_genre:
-            print(f"  Жанр: из MusicBrainz — «{mb_genre}» (было: {genre or 'пусто'})")
-            data["genre"] = mb_genre
-            genre = mb_genre
+        bc_genre = bandcamp_genre(artist, title, album)
+        if bc_genre:
+            print(f"  Жанр: из Bandcamp — «{bc_genre}» (было: {genre or 'пусто'})")
+            data["genre"] = bc_genre
+            genre = bc_genre
     if not genre:
         existing_genre = read_existing_genre(path)
         if existing_genre:
@@ -5091,8 +5817,15 @@ def process_file(path):
     # №20.4: файловая дата - только гипотеза старого прогона. Если сеть уже
     # подтвердила, что раннего релиза нет (pair_done без second_released в кеше) -
     # файловый маркер игнорируем: iTunes-истина главнее файла
-    if existing_second and data.get("pair_checked_no_early"):
-        print(f"  Вторая дата: из файла {existing_second} — сеть подтвердила, что раннего релиза нет, не пишу")
+    if data.get("pair_checked_no_early"):
+        # №30: сеть подтвердила «раннего нет» — сносим и файловую вторую дату,
+        # и поля пары в data: фантом трековой записи не доживает до USLT
+        # (bp_apply их уже чистит; здесь страховка для офлайн-маршрутов)
+        if existing_second:
+            print(f"  Вторая дата: из файла {existing_second} — сеть подтвердила, что раннего релиза нет, не пишу")
+        for _k in ("second_released", "single_confirmed", "first_type"):
+            if data.get(_k):
+                data.pop(_k, None)
         existing_second = ""
 
     # №21.1: дата ПОЗЖЕ первой без подтверждения сетью — гипотеза старого
